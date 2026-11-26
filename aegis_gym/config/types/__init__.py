@@ -11,6 +11,7 @@ from .bc import (
 from .debug import DebugCfg
 from .domain_randomization import (
     AdmittanceDRCfg,
+    ArmDistractorCfg,
     CameraDropoutCfg,
     CameraFovValueCfg,
     CameraPoseCfg,
@@ -58,6 +59,7 @@ __all__ = [
     "AdmittanceDRCfg",
     "Algorithm",
     "AlgorithmCfg",
+    "ArmDistractorCfg",
     "BCCfg",
     "BaseCfg",
     "CNNLayerCfg",
