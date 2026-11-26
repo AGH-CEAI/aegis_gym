@@ -99,3 +99,9 @@ object_physics:
     # Per-episode scaling of dynamic scene object friction and mass (e.g. Push-T tee).
     friction_ratio_range: [0.5, 1.75]
     mass_scale_range: [0.7, 1.4]
+object_color:
+    enabled: False
+    # per episode, the object's pixels recoloured (keeping the rendered shading); push_t needs the
+    # tee rendered grey (env `tee_render_color`); RGB in [0, 1], else uniform with 1 - palette_prob
+    palette: []
+    palette_prob: 1.0

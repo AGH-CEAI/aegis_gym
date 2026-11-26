@@ -22,6 +22,7 @@ from .domain_randomization import (
     ImageAugCfg,
     MaxSpeedCfg,
     ObjectPhysicsDRCfg,
+    ObjectColorCfg,
     PDGainCfg,
 )
 from .enum_types import (
@@ -87,6 +88,7 @@ __all__ = [
     "Modality",
     "MultimodalCfg",
     "ObjectPhysicsDRCfg",
+    "ObjectColorCfg",
     "PDGainCfg",
     "PolicyBCCfg",
     "PolicyCfg",
