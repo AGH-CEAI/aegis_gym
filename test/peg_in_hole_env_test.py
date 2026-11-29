@@ -336,7 +336,7 @@ def test_observation_groups():
     assert obs[PegInHoleEnv.PRIVILEGED_OBS_GROUP].shape == (NUM_ENVS, 12)
 
 
-def test_seated_peg_is_a_success_with_zero_keypoint_distance():
+def test_seated_peg_is_a_success_in_all_stages():
     env = _env()
     hole = env.hole_pos[0]
     tip = th.tensor([hole[0], hole[1], hole[2] - env.seated_depth])
@@ -345,19 +345,44 @@ def test_seated_peg_is_a_success_with_zero_keypoint_distance():
 
     env._update_insertion_state(peg.expand(NUM_ENVS, 7).clone())
 
-    assert env.keypoint_dist[0].item() == pytest.approx(0.0, abs=1e-6)
     assert env.depth[0].item() == pytest.approx(env.seated_depth)
-    assert env._reward_depth_progress()[0].item() == pytest.approx(1.0)
-    assert env._reward_keypoints_fine()[0].item() == pytest.approx(0.5)
+    for stage in ("engaged", "half", "seated"):
+        assert env._in_stage(stage).all()
+    # the squashing peaks at 1 / (2 + b)
+    assert env._reward_align_xy()[0].item() == pytest.approx(0.25, abs=1e-4)
+    assert env._reward_insert_z()[0].item() == pytest.approx(1 / 3, abs=1e-4)
 
 
-def test_depth_progress_is_gated_by_the_yaw():
+def test_stages_need_the_depth_and_the_clearance():
     env = _env()
-    env.depth[:] = env.success_depth
-    env.xy_err[:] = 0.0
-    env.yaw_err[:] = th.tensor([0.0, math.radians(5.0), math.radians(15.0), -0.5])
+    env.depth[:] = th.tensor([0.5, 0.5, 0.97, 0.97]) * env.seated_depth
+    env.xy_err[:] = th.tensor([0.0, 2.0, 0.0, 2.0]) * env.clearance
 
-    assert env._reward_depth_progress().tolist() == pytest.approx([1.0, 1.0, 0.0, 0.0])
+    assert env._reward_stage_engaged().tolist() == [1.0, 0.0, 1.0, 0.0]
+    assert env._reward_stage_half().tolist() == [1.0, 0.0, 1.0, 0.0]
+    assert env._reward_stage_seated().tolist() == [0.0, 0.0, 1.0, 0.0]
+
+
+def test_insertion_reward_is_gated_by_the_yaw():
+    env = _env()
+    env.depth[:] = env.seated_depth
+    env.xy_err[:] = 0.0
+    env.yaw_err[:] = th.tensor([0.0, math.radians(2.0), math.radians(5.0), -0.5])
+
+    gated = (env._reward_insert_z() > 0).tolist()
+    assert gated == [True, True, False, False]
+
+
+def test_insertion_pays_down_to_the_full_seat():
+    # the hovering of the first run stopped short of the success depth: deeper has to pay more
+    env = _env()
+    env.xy_err[:] = 0.0
+    env.yaw_err[:] = 0.0
+    env.depth[:] = th.tensor([0.3, 0.6, 0.9, 1.0]) * env.seated_depth
+
+    rew = env._reward_insert_z().tolist()
+    assert rew == sorted(rew)
+    assert rew[0] < rew[-1]
 
 
 def test_actions_keep_the_tips_in_the_workspace():
@@ -377,8 +402,24 @@ def test_actions_keep_the_tips_in_the_workspace():
     assert th.allclose(env._limit_action_to_workspace(-out, tcp), -out, atol=1e-5)
 
 
-def test_oracle_policy_inserts_the_peg():
+def test_oracle_policy_inserts_the_peg_and_stays_seated():
     env = _env()
+    for _ in range(env.max_episode_length):
+        _, _, dones, extras = env.step(env.scripted_action())
+        assert not dones.any()  # the success doesn't end the episode
+        if extras["success"].all():
+            break
+    assert extras["success"].all()
+
+    # the seated peg keeps collecting the stage bonuses
+    _, reward, _, extras = env.step(env.scripted_action())
+    assert extras["success"].all()
+    stages = sum(env.reward_scales[f"stage_{s}"] for s in ("engaged", "half", "seated"))
+    assert (reward > stages).all()
+
+
+def test_success_ends_the_episode_when_configured():
+    env = _env(env_dict={"terminate_on_success": True})
     successes = th.zeros(NUM_ENVS, dtype=th.bool)
     for _ in range(env.max_episode_length):
         _, _, dones, extras = env.step(env.scripted_action())
@@ -411,17 +452,6 @@ def test_time_out():
 
     assert dones.tolist() == [False, False, True, False]
     assert extras["time_outs"].tolist() == [0.0, 0.0, 1.0, 0.0]
-
-
-def test_contact_penalty_ramps_up():
-    env = _env()
-    env.force_norm[:] = env.force_contact_threshold + 2.0
-    env.global_step = 0
-    assert env._reward_contact_penalty().abs().max().item() == 0.0
-    env.global_step = env.contact_penalty_ramp_steps // 2
-    assert env._reward_contact_penalty()[0].item() == pytest.approx(-1.0)
-    env.global_step = 10 * env.contact_penalty_ramp_steps
-    assert env._reward_contact_penalty()[0].item() == pytest.approx(-2.0)
 
 
 def test_invalid_active_slots_are_rejected():
