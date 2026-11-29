@@ -1,4 +1,4 @@
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from typing import Any
 
 import torch as th
@@ -7,6 +7,13 @@ from tensordict import TensorDict
 from aegis_gym.config.types import CamerasSetup
 
 from ..base_env import BaseEnv, Modality, ResetReturn, StepReturn
+
+
+def innermost_env(env: BaseEnv) -> BaseEnv:
+    """The env under all the wrappers (`unwrapped` removes a single one)."""
+    while isinstance(env, BaseEnvWrapper):
+        env = env.unwrapped
+    return env
 
 
 class BaseEnvWrapper(BaseEnv):
@@ -38,10 +45,27 @@ class BaseEnvWrapper(BaseEnv):
     def get_cameras_setup(self) -> CamerasSetup:
         return self._env.get_cameras_setup()
 
+    def get_modality_observation(self, modality: Modality) -> th.Tensor:
+        return self._env.get_modality_observation(modality)
+
     def get_modality_observations(
         self, modalities: Collection[Modality] | None = None
     ) -> TensorDict:
         return self._env.get_modality_observations(modalities=modalities)
+
+    @property
+    def available_state_obs(self) -> frozenset[str]:
+        return self._env.available_state_obs
+
+    def get_state_obs(self, names: Sequence[str]) -> th.Tensor:
+        return self._env.get_state_obs(names)
+
+    @property
+    def supports_seeded_reset(self) -> bool:
+        return self._env.supports_seeded_reset
+
+    def apply_domain_randomization(self, envs_idx: th.Tensor) -> None:
+        self._env.apply_domain_randomization(envs_idx)
 
     def get_observations(self) -> TensorDict:
         return self._env.get_observations()

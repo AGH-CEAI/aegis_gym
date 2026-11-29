@@ -5,6 +5,7 @@ import pytest
 import torch as th
 
 import aegis_gym.config  # noqa: F401
+from aegis_gym.runners.bc_policy import ExperienceBuffer
 from aegis_gym.runners.bc_runner import (
     BehaviorCloningRunner,
     _mean_episode_extras,
@@ -35,15 +36,18 @@ class _FakeEnv:
     def __init__(self):
         self.num_steps = 0
         self.extras = {}
-        tcp_pose = th.zeros(NUM_ENVS, 7)
-        self.manipulator = SimpleNamespace(get_tcp_pose=lambda: tcp_pose)
-        self.object = SimpleNamespace(get_pose=lambda: th.zeros(NUM_ENVS, 7))
 
-    def get_observations(self) -> th.Tensor:
-        return th.zeros(NUM_ENVS, 1)
+    def get_observations(self) -> dict:
+        return {"policy": th.full((NUM_ENVS, 3), 7.0)}
+
+    def get_modality_observation(self, modality) -> th.Tensor:
+        return th.zeros(NUM_ENVS, 7)
 
     def get_modality_observations(self, modalities) -> dict:
         return {m: th.zeros(NUM_ENVS, 3, 4, 4) for m in modalities}
+
+    def get_state_obs(self, names: list[str]) -> th.Tensor:
+        return th.zeros(NUM_ENVS, 7 * len(names))
 
     def step(self, actions: th.Tensor):
         self.num_steps += 1
@@ -54,17 +58,31 @@ class _FakeEnv:
         return self.get_observations(), th.zeros(NUM_ENVS), dones, self.extras
 
 
-def _collecting_runner(teacher_mixing: bool) -> BehaviorCloningRunner:
+class _FixedStudent:
+    """A memoryless student with fixed actions."""
+
+    has_memory = False
+
+    def __call__(self, rgb: th.Tensor, state: th.Tensor) -> th.Tensor:
+        return th.tensor([[0.5, 0.0], [0.0, 0.0]])
+
+
+def _collecting_runner(
+    teacher_mixing: bool, clip: bool = False, stored: list | None = None
+) -> BehaviorCloningRunner:
     runner = object.__new__(BehaviorCloningRunner)
     runner.env = _FakeEnv()
     runner.logger = _FakeLogger()
     runner._num_steps_per_env = 3
     runner._use_teacher_mixing = teacher_mixing
+    runner._clip_teacher_actions = clip
+    runner._state_obs = ["tcp_pose"]
     # env 0: the student is close to the teacher, env 1: far (the teacher takes over)
     teacher_actions = th.tensor([[0.5, 0.0], [2.0, 0.0]])
     runner._teacher = lambda obs: teacher_actions
-    runner._policy = lambda rgb, pose: th.tensor([[0.5, 0.0], [0.0, 0.0]])
-    runner._buffer = SimpleNamespace(add=lambda *args: None)
+    runner._policy = _FixedStudent()
+    stored = stored if stored is not None else []
+    runner._buffer = SimpleNamespace(add=lambda *args, **kwargs: stored.append(args))
     return runner
 
 
@@ -77,6 +95,92 @@ def test_collection_reports_the_student_vs_teacher_statistics():
     # the executed (clamped) norms: student 0.5 / 2, teacher (0.5 + 1) / 2
     assert stats["action_norm_ratio"] == pytest.approx(0.5 / 1.5)
     assert stats["teacher_action_saturation"] == pytest.approx(0.25)
+
+
+def test_clipped_labels_are_the_executed_teacher_actions():
+    stored = []
+    stats = _collecting_runner(
+        teacher_mixing=True, clip=True, stored=stored
+    )._collect_with_rl_teacher()
+
+    _rgb, _state, _pose, labels = stored[0]
+    assert labels.tolist() == [[0.5, 0.0], [1.0, 0.0]]
+    # env 1: |0 - 1| = 1 is still a takeover
+    assert stats["teacher_intervention_rate"] == pytest.approx(0.5)
+    # the raw error stays comparable with the unclipped runs, the executed one: (0 + 1) / 4
+    assert stats["action_error_onpolicy"] == pytest.approx(1.0)
+    assert stats["action_error_onpolicy_executed"] == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize("image_dtype", [th.float32, th.uint8])
+def test_buffer_returns_the_images_in_0_1(image_dtype):
+    images = th.rand(NUM_ENVS, 3, 4, 4)
+    buffer = ExperienceBuffer(
+        num_envs=NUM_ENVS,
+        max_size=1,
+        img_shape=(3, 4, 4),
+        state_dim=7,
+        action_dim=2,
+        dtype=th.float32,
+        image_dtype=image_dtype,
+    )
+    buffer.add(
+        images, th.zeros(NUM_ENVS, 7), th.zeros(NUM_ENVS, 7), th.zeros(NUM_ENVS, 2)
+    )
+
+    batch = next(buffer.get_batches(num_mini_batches=1, num_epochs=1))
+
+    assert batch["rgb_obs"].dtype == th.float32
+    assert th.allclose(batch["rgb_obs"], images, atol=0.5 / 255 + 1e-6)
+
+
+def test_buffer_holds_an_empty_state_of_an_image_only_student():
+    buffer = ExperienceBuffer(
+        num_envs=NUM_ENVS,
+        max_size=3,
+        img_shape=(3, 4, 4),
+        state_dim=0,
+        action_dim=2,
+        dtype=th.float32,
+    )
+    for _ in range(3):
+        buffer.add(
+            th.rand(NUM_ENVS, 3, 4, 4),
+            th.zeros(NUM_ENVS, 0),
+            th.zeros(NUM_ENVS, 7),
+            th.zeros(NUM_ENVS, 2),
+        )
+
+    batch = next(buffer.get_batches(num_mini_batches=1, num_epochs=1))
+
+    assert batch["robot_pose"].shape == (3 * NUM_ENVS, 0)
+    assert batch["rgb_obs"].shape == (3 * NUM_ENVS, 3, 4, 4)
+
+
+def test_buffer_memory_estimate_matches_the_allocation():
+    args = {
+        "num_envs": 4,
+        "max_size": 5,
+        "img_shape": (9, 8, 8),
+        "state_dim": 9,
+        "action_dim": 2,
+        "dtype": th.float32,
+        "image_dtype": th.uint8,
+    }
+    buffer = ExperienceBuffer(**args)
+    allocated = sum(
+        t.numel() * t.element_size()
+        for t in (
+            buffer._rgb_obs,
+            buffer._robot_pose,
+            buffer._object_poses,
+            buffer._goal_poses,
+            buffer._actions,
+            buffer._episode_starts,
+        )
+    )
+
+    assert ExperienceBuffer.estimate_bytes(**args) == allocated
 
 
 def test_collection_without_mixing_has_no_intervention_rate():

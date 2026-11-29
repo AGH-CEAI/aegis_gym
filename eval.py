@@ -1,3 +1,4 @@
+import copy
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -19,15 +20,12 @@ from aegis_gym.config import (
     parse_arguments,
 )
 from aegis_gym.config.types import (
-    IMAGE_MODALITIES,
     POLICY_PREVIEW_SEEDS,
     Algorithm,
-    DebugCfg,
     ExpConfig,
-    Modality,
 )
 from aegis_gym.envs import BaseEnv
-from aegis_gym.envs.wrappers import ObsPreviewEnvWrapper
+from aegis_gym.envs.wrappers import ObsPreviewEnvWrapper, VisionAugEnvWrapper
 from aegis_gym.runners import BehaviorCloningRunner, OnPolicyRunner
 from aegis_gym.runners.policy_preview import (
     InferencePolicy,
@@ -36,7 +34,15 @@ from aegis_gym.runners.policy_preview import (
     make_visual_bc_policy,
     preview_iteration,
 )
-from train import create_env, create_policy_preview_recorder, init_clearml_task
+from train import (
+    DEFAULT_FINAL_EVAL_EPISODES,
+    FINAL_EVAL_TITLE,
+    create_env,
+    create_policy_evaluator,
+    create_policy_preview_recorder,
+    evaluate_bc_student,
+    init_clearml_task,
+)
 
 
 def main():
@@ -52,6 +58,7 @@ def main():
         time.sleep(5)
     # checked before creating the evaluation task
     preview_target = get_preview_target_task(args) if args.preview_checkpoints else None
+    eval_target = get_eval_target_task(args) if args.evaluate_checkpoints else None
     # The ClearML task must exists for connecting configuration
     task = init_clearml_task(
         project_name=args.project_name,
@@ -80,6 +87,11 @@ def main():
 
     if preview_target is not None:
         preview_checkpoints(env=env, cfg=cfg, target=preview_target)
+        logger.info("Finished evaluation script")
+        return
+
+    if eval_target is not None:
+        evaluate_checkpoints(env=env, cfg=cfg, target=eval_target)
         logger.info("Finished evaluation script")
         return
 
@@ -145,31 +157,142 @@ def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     logger.info(f"Previews reported to: {target.get_output_log_web_page()}")
 
 
-def make_checkpoint_loader(
-    env: BaseEnv, cfg: ExpConfig
-) -> Callable[[Path], InferencePolicy]:
+def get_eval_target_task(args: LaunchArgs) -> Task:
+    """The ClearML training task whose checkpoints are evaluated (`--evaluate-checkpoints`)."""
+    is_rl = args.algorithm == Algorithm.RL
+    task_id = args.load_rl_task_id if is_rl else args.load_bc_task_id
+    if task_id is None:
+        flag = "--load-rl-task-id" if is_rl else "--load-bc-task-id"
+        raise ValueError(
+            f"`--evaluate-checkpoints` requires the training task, see `{flag}`."
+        )
+    task = Task.get_task(task_id=task_id)
+    if task.get_status() == "published":
+        raise ValueError(
+            f"The ClearML task {task_id} is published, its results can't be extended."
+        )
+    return task
+
+
+def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     """
-    Loads the checkpoints into a single runner, as the preview's policy. They aren't connected to
-    the evaluation task as its input models, these are the target task's own checkpoints.
+    The success rate of the `target` task's best (`model_best`) and last checkpoint on the
+    held-out seeds, reported to the `target` task as `policy_eval_final_best` / `_last` (with the
+    domain randomization: `..._dr<seed>`), also as its single values.
+    """
+    logger = get_logger("Eval")
+    args = cfg.args
+    num_episodes = args.eval_episodes
+    if num_episodes is None and cfg.logger_cfg.policy_eval_final_episodes <= 0:
+        num_episodes = DEFAULT_FINAL_EVAL_EPISODES
+
+    is_bc = args.algorithm == Algorithm.BC
+    if is_bc and args.eval_dr_seed is not None and cfg.dr_cfg.enabled:
+        env = VisionAugEnvWrapper(
+            env=env, cfg_image_aug=cfg.dr_cfg.image_aug, cfg_env=cfg.env_cfg
+        )
+    evaluator = create_policy_evaluator(
+        env=env,
+        cfg=cfg,
+        final=True,
+        domain_randomization_seed=args.eval_dr_seed,
+        num_episodes=num_episodes,
+        report_task=target,
+        # per task: the evaluations of several tasks in one experiment don't overwrite each other
+        out_dir=Path(cfg.logger_cfg.local_log_dir) / "policy_eval" / target.id,
+    )
+    if evaluator is None:
+        raise RuntimeError("The policy evaluation isn't available for this setup.")
+
+    prefix = "checkpoint" if is_bc else "model"
+    checkpoints = list_clearml_checkpoint_artifacts(
+        target, clearml_artifact_name=prefix
+    )
+    named = {"last": checkpoints[-1][1]} if checkpoints else {}
+    if "model_best" in target.artifacts:
+        named["best"] = "model_best"
+    if not named:
+        raise FileNotFoundError(
+            f"The ClearML task {target.id} has no `model_best` or `{prefix}_<N>` checkpoints, "
+            f"available artifacts: {list(target.artifacts)}"
+        )
+
+    load_checkpoint = make_checkpoint_runner_loader(env=env, cfg=cfg)
+    suffix = evaluator.title_suffix
+    # by iteration, so the best checkpoint being the last one is evaluated once
+    to_evaluate: dict[int, tuple[Callable, list[str]]] = {}
+    for kind, name in named.items():
+        local_path = target.artifacts[name].get_local_copy()
+        if local_path is None:
+            raise FileNotFoundError(f"Failed to download the artifact '{name}'")
+        policy, iteration = load_checkpoint(Path(local_path))
+        logger.info(f"The {kind} checkpoint `{name}` is of the iteration {iteration}")
+        # a copy, the runner's policy is replaced by the next checkpoint
+        _, titles = to_evaluate.setdefault(iteration, (copy.deepcopy(policy), []))
+        titles.append(f"{FINAL_EVAL_TITLE}_{kind}{suffix}")
+
+    for iteration, (policy, titles) in to_evaluate.items():
+        logger.info(f">>> Evaluating the iteration {iteration} as {', '.join(titles)}")
+        if is_bc:
+            evaluate_bc_student(
+                evaluator=evaluator,
+                env=env,
+                student=policy,
+                cfg=cfg,
+                iteration=iteration,
+                titles=titles,
+                single_values=True,
+            )
+        else:
+            evaluator.evaluate(
+                policy=policy, iteration=iteration, titles=titles, single_values=True
+            )
+        target.flush(wait_for_uploads=True)
+    logger.info(f"Evaluation reported to: {target.get_output_log_web_page()}")
+
+
+def make_checkpoint_runner_loader(
+    env: BaseEnv, cfg: ExpConfig
+) -> Callable[[Path], tuple[Callable, int]]:
+    """
+    Loads the checkpoints into a single runner: (its policy, the checkpoint's iteration). They
+    aren't connected to the evaluation task as its input models, these are the target task's own
+    checkpoints.
     """
     device = cfg.get_device()
     if cfg.args.algorithm == Algorithm.RL:
         rl_runner = OnPolicyRunner(env=env, cfg=cfg)
 
-        def load_rl(path: Path) -> InferencePolicy:
+        def load_rl(path: Path) -> tuple[Callable, int]:
             with without_clearml_load_binding():
                 rl_runner.load(path)
-            return rl_runner.get_inference_policy(device=device)
+            return rl_runner.get_inference_policy(device=device), rl_runner.current_iter
 
         return load_rl
 
     bc_runner = BehaviorCloningRunner(env=env, cfg=cfg, teacher=None)
 
-    def load_bc(path: Path) -> InferencePolicy:
+    def load_bc(path: Path) -> tuple[Callable, int]:
         with without_clearml_load_binding():
             bc_runner.load(path)
-        student = bc_runner.get_inference_policy(device=device).eval()
-        return make_visual_bc_policy(env=env, bc_policy=student)
+        return bc_runner.get_inference_policy(device=device), bc_runner.current_iter
+
+    return load_bc
+
+
+def make_checkpoint_loader(
+    env: BaseEnv, cfg: ExpConfig
+) -> Callable[[Path], InferencePolicy]:
+    """The checkpoints of `make_checkpoint_runner_loader()` as the preview's policy."""
+    load_checkpoint = make_checkpoint_runner_loader(env=env, cfg=cfg)
+    if cfg.args.algorithm == Algorithm.RL:
+        return lambda path: load_checkpoint(path)[0]
+
+    def load_bc(path: Path) -> InferencePolicy:
+        student, _ = load_checkpoint(path)
+        return make_visual_bc_policy(
+            env=env, bc_policy=student.eval(), state_obs=cfg.bc_cfg.policy.state_obs
+        )
 
     return load_bc
 
@@ -201,35 +324,34 @@ def eval_policy_single(
 
     # TODO(issue#101): Design arguments and config manager for policy loading
     policy = load_policy(env=env, cfg=cfg)
+    if args.algorithm == Algorithm.BC:
+        # the configured student inputs, and a memory's state carried between the steps
+        policy = make_visual_bc_policy(
+            env=env, bc_policy=policy, state_obs=cfg.bc_cfg.policy.state_obs
+        )
     obs, _ = env.reset()
     metrics = run_eval(
         env=env,
         policy=policy,
-        stage=args.algorithm,
         max_steps=max_steps,
         obs=obs,
         device=device,
-        debug_cfg=cfg.debug_cfg,
     )
     log_metrics(clearml_task, metrics)
 
     preview = create_policy_preview_recorder(env=env, cfg=cfg)
     if preview is None:
         return
-    if args.algorithm == Algorithm.BC:
-        policy = make_visual_bc_policy(env=env, bc_policy=policy)
     preview.record(policy=policy, iteration=0)
 
 
 # TODO(issue#100): Unify policy model types under a common base class or type alias
 def run_eval(
     env: BaseEnv,
-    policy: Callable,
-    stage: Algorithm,
+    policy: InferencePolicy,
     max_steps: int,
     obs: th.Tensor,
     device: th.device,
-    debug_cfg: DebugCfg,
 ) -> dict[str, float]:
     logger = get_logger("Eval")
     total_rewards = th.zeros(env.num_envs, device=device)
@@ -238,29 +360,14 @@ def run_eval(
     start_time = time.perf_counter()
     total_inference_time = 0.0
 
-    # TODO(issue#135) This shouldn't be defined in the eval code!
-    def get_obs_vis() -> th.Tensor:
-        obs = env.get_modality_observations(modalities=IMAGE_MODALITIES)
-        return th.cat([obs[m] for m in IMAGE_MODALITIES], dim=1).float()
+    # without the graph: a memory's state would carry it through the whole run
+    with th.inference_mode():
+        for _ in tqdm(range(max_steps), desc="Evaluation", unit="step"):
+            actions = policy(obs)
+            obs, rews, _dones, _infos = env.step(actions)
 
-    vis_debug_params = {}
-    if debug_cfg.enabled:
-        vis_debug_params = debug_cfg.as_dict()
-        vis_debug_params.pop("enabled")
-
-    for _ in tqdm(range(max_steps), desc="Evaluation", unit="step"):
-        match stage:
-            case Algorithm.RL:
-                actions = policy(obs)
-            case Algorithm.BC:
-                rgb_obs = get_obs_vis()
-                tcp_pose = env.get_modality_observation(Modality.TCP_POSE)
-                actions = policy(rgb_obs, tcp_pose)
-
-        obs, rews, _dones, _infos = env.step(actions)
-
-        total_rewards += rews
-        episode_lengths += 1
+            total_rewards += rews
+            episode_lengths += 1
 
     logger.info("Finished model inference")
 

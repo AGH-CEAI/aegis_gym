@@ -1,3 +1,4 @@
+import copy
 import math
 import re
 import statistics
@@ -20,11 +21,21 @@ from aegis_gym.config.types import (
     BCCfg,
     CamerasSetup,
     ExpConfig,
+    Modality,
 )
-from aegis_gym.envs import BaseEnv, BaseManipulator
+from aegis_gym.envs import BaseEnv
+from aegis_gym.envs.wrappers import innermost_env
 
 from .base_runner import BasePolicyRunner
-from .bc_policy import ExperienceBuffer, Policy, ResetLastLayerTarget
+from .bc_policy import (
+    ExperienceBuffer,
+    MemoryState,
+    Policy,
+    ResetLastLayerTarget,
+    goal_planar_pose,
+    latent_pose_errors,
+    latent_pose_target,
+)
 from .writer_cfg import resolve_log_writer_cfg
 
 
@@ -73,6 +84,21 @@ class BehaviorCloningRunner(BasePolicyRunner):
     def _extract_config(self) -> None:
         self._num_steps_per_env = self.cfg_train.num_steps_per_env
         self._use_teacher_mixing = self.cfg_train.use_teacher_mixing
+        self._clip_teacher_actions = self.cfg_train.clip_teacher_actions
+        self._state_obs = self.cfg_train.policy.state_obs
+        self._memory_cfg = self.cfg_train.policy.memory
+        self._memory_state: MemoryState | None = None
+        get_logger("BCRunner").info(
+            f"Student inputs {self._state_obs}, clipped teacher labels "
+            f"{self._clip_teacher_actions}, image buffer {self.cfg_train.image_buffer_dtype}, "
+            f"memory {self._memory_cfg.type}"
+            + (
+                ""
+                if self._memory_cfg.type == "none"
+                else f" (residual {self._memory_cfg.residual}, chunks of "
+                f"{self._memory_cfg.sequence_length} + burn-in {self._memory_cfg.burn_in})"
+            )
+        )
 
         encoder_type = self.cfg_train.policy.encoder_type
         self._enable_recon = encoder_type == "autoencoder"
@@ -100,14 +126,21 @@ class BehaviorCloningRunner(BasePolicyRunner):
         cfg = ConfigManager.get_config()
         im_h, im_w = cfg.env_cfg.image_resolution
 
+        state_obs_dims = {
+            name: self.env.get_state_obs([name]).shape[-1] for name in self._state_obs
+        }
+        state_dim = sum(state_obs_dims.values())
+
         # Multi-task policy with action and pose heads
         self._policy = Policy(
             cfg_policy=self.cfg_train.policy,
             action_dim=action_dim,
+            state_obs_dim=state_dim,
             num_cameras=num_cameras,
             image_height=im_h,
             image_width=im_w,
             device=self.device,
+            state_obs_dims=state_obs_dims,
         )
 
         # Initialize optimizer
@@ -116,15 +149,117 @@ class BehaviorCloningRunner(BasePolicyRunner):
         )
 
         # Experience buffer with pose data
-        self._buffer = ExperienceBuffer(
-            num_envs=self.env.num_envs,
-            max_size=self.cfg_train.buffer_size,
-            img_shape=rgb_shape,
-            state_dim=self.cfg_train.policy.action_head_state_obs_dim,
-            action_dim=action_dim,
-            device=str(self.device),
-            dtype=self._policy.dtype,
+        buffer_args = {
+            "num_envs": self.env.num_envs,
+            "max_size": self.cfg_train.buffer_size,
+            "img_shape": rgb_shape,
+            "state_dim": state_dim,
+            "action_dim": action_dim,
+            "dtype": self._policy.dtype,
+            "image_dtype": _IMAGE_BUFFER_DTYPES[self.cfg_train.image_buffer_dtype],
+        }
+        self._check_buffer_fits(ExperienceBuffer.estimate_bytes(**buffer_args))
+        self._buffer = ExperienceBuffer(device=str(self.device), **buffer_args)
+
+    def _check_update_fits(self) -> None:
+        """
+        One forward and backward pass on a dummy mini-batch of the size a full buffer gives, so a
+        GPU too small for the updates fails now, not after the buffer has filled up (~20 it).
+        """
+        if self.device.type != "cuda":
+            return
+        logger = get_logger("BCRunner")
+        gb = 1024**3
+        batch_size = (
+            self.cfg_train.buffer_size
+            * self.env.num_envs
+            // self.cfg_train.num_mini_batches
         )
+        # with a memory: the chunks of the trained steps, each with its burn-in steps before
+        memory = self._memory_cfg
+        num_chunks = math.ceil(batch_size / memory.sequence_length)
+        lead = (
+            (memory.burn_in + memory.sequence_length, num_chunks)
+            if self._policy.has_memory
+            else (batch_size,)
+        )
+
+        def zeros(*shape: int) -> th.Tensor:
+            return th.zeros(*lead, *shape, dtype=self._policy.dtype, device=self.device)
+
+        batch = {
+            "rgb_obs": zeros(*self._buffer.img_shape),
+            "robot_pose": zeros(self._buffer.state_dim),
+        }
+        # the dummy batch must not move the BatchNorm statistics
+        state = copy.deepcopy(self._policy.state_dict())
+        th.cuda.reset_peak_memory_stats(self.device)
+        try:
+            if self._policy.has_memory:
+                starts = th.zeros(lead, dtype=th.bool, device=self.device)
+                actions, latent = self._policy.sequence(
+                    batch["rgb_obs"],
+                    batch["robot_pose"],
+                    starts,
+                    memory.burn_in,
+                    return_latents=True,
+                )
+                latent = latent.flatten(0, 1)
+                batch = {k: v[memory.burn_in :].flatten(0, 1) for k, v in batch.items()}
+            else:
+                actions, latent = self._policy.forward_with_latent(
+                    batch["rgb_obs"], batch["robot_pose"]
+                )
+            loss = actions.sum()
+            pred_latent_pose = self._policy.predict_latent_pose(latent)
+            if pred_latent_pose is not None:
+                loss = loss + pred_latent_pose.sum()
+            for pred_pose in self._policy.predict_pose(batch["rgb_obs"]):
+                loss = loss + pred_pose.sum()
+            loss = loss + self._compute_recon_loss(batch)[0]
+            expert_kl = self._policy.expert_kl()
+            if expert_kl is not None:
+                loss = loss + expert_kl
+            loss.backward()
+        except th.cuda.OutOfMemoryError as e:
+            free, total = th.cuda.mem_get_info(self.device)
+            raise RuntimeError(
+                f"A full mini-batch ({batch_size} trained samples = buffer_size "
+                f"{self.cfg_train.buffer_size} x {self.env.num_envs} envs / num_mini_batches "
+                f"{self.cfg_train.num_mini_batches}) doesn't fit into the GPU ({total / gb:.1f} "
+                "GB). Use fewer envs, a smaller `buffer_size` or more `num_mini_batches`."
+            ) from e
+        finally:
+            self._optimizer.zero_grad(set_to_none=True)
+            self._policy.load_state_dict(state)
+        peak = th.cuda.max_memory_allocated(self.device)
+        free, total = th.cuda.mem_get_info(self.device)
+        logger.info(
+            f"Update check: a full mini-batch of {batch_size} samples peaks at {peak / gb:.1f} GB "
+            f"of tensors; GPU in use {(total - free) / gb:.1f} of {total / gb:.1f} GB"
+        )
+        th.cuda.empty_cache()
+
+    def _check_buffer_fits(self, buffer_bytes: int) -> None:
+        """Fails before the allocation if the buffer can't fit into the free GPU memory."""
+        logger = get_logger("BCRunner")
+        gb = 1024**3
+        if self.device.type != "cuda":
+            logger.info(f"Experience buffer: {buffer_bytes / gb:.2f} GB")
+            return
+        free, total = th.cuda.mem_get_info(self.device)
+        logger.info(
+            f"Experience buffer: {buffer_bytes / gb:.2f} GB; GPU free {free / gb:.1f} of "
+            f"{total / gb:.1f} GB"
+        )
+        if buffer_bytes > free * _BUFFER_MAX_FREE_SHARE:
+            raise RuntimeError(
+                f"The experience buffer needs {buffer_bytes / gb:.2f} GB, but only "
+                f"{free / gb:.1f} GB of GPU memory is free (at most "
+                f"{_BUFFER_MAX_FREE_SHARE:.0%} of it for the buffer, the rest is for the "
+                "training). Lower `buffer_size` or the number of envs, or set "
+                "`image_buffer_dtype: uint8`."
+            )
 
     def learn(
         self,
@@ -132,9 +267,14 @@ class BehaviorCloningRunner(BasePolicyRunner):
         init_at_random_ep_len: bool = False,
         preview: Callable[[int], dict[str, float]] | None = None,
         preview_interval: int = 0,
+        evaluate: Callable[[int], dict[str, float]] | None = None,
+        eval_interval: int = 0,
     ) -> None:
         self._buffer.clear()
+        self._memory_state = None
+        self._check_update_fits()
         use_preview = preview is not None and preview_interval > 0
+        use_eval = evaluate is not None and eval_interval > 0
 
         start_iter = self._current_iter
         end_iter = start_iter + num_learning_iterations
@@ -151,22 +291,55 @@ class BehaviorCloningRunner(BasePolicyRunner):
             total_recon_loss = 0.0
             total_pose_pos_err = 0.0
             total_pose_rot_err = 0.0
+            total_latent_pose_loss = th.tensor(0.0, device=self.device)
+            total_latent_pose_pos_err = 0.0
+            total_latent_pose_yaw_err = 0.0
+            total_expert_kl = th.tensor(0.0, device=self.device)
+            total_expert_kl_loss = th.tensor(0.0, device=self.device)
+            fusion_sums: dict[str, float] = {}
             num_batches = 0
             last_recons = None
             last_batch = None
 
             start_time = time.time()
-            generator = self._buffer.get_batches(
-                self.cfg_train.num_mini_batches, self.cfg_train.num_epochs
-            )
-
-            for batch in generator:
+            for batch in self._training_batches():
                 # Forward pass for both action and pose prediction
-                pred_action = self._policy(batch["rgb_obs"], batch["robot_pose"])
+                if self._policy.has_memory:
+                    pred_action, latent, batch = self._predict_chunk_actions(batch)
+                else:
+                    pred_action, latent = self._policy.forward_with_latent(
+                        batch["rgb_obs"], batch["robot_pose"]
+                    )
                 pred_poses = self._policy.predict_pose(batch["rgb_obs"])
+                latent_pose_loss = th.tensor(0.0, device=self.device)
+                pred_latent_pose = self._policy.predict_latent_pose(latent)
+                if pred_latent_pose is not None:
+                    goals = batch["goal_poses"] if self._decoder_in_goal_frame else None
+                    latent_pose_loss = self.cfg_train.policy.latent_pose_loss_weight * (
+                        F.mse_loss(
+                            pred_latent_pose,
+                            latent_pose_target(batch["object_poses"], goals),
+                        )
+                    )
+                    pos_err, yaw_err = latent_pose_errors(
+                        pred_latent_pose.detach(), batch["object_poses"], goals
+                    )
+                    total_latent_pose_pos_err += pos_err.mean().item()
+                    total_latent_pose_yaw_err += yaw_err.mean().item()
 
                 # Compute action prediction loss
                 action_loss = F.mse_loss(pred_action, batch["actions"])
+
+                # the multimodal fusion's experts: their KL to N(0, I), weighted into the loss
+                expert_kl_loss = th.tensor(0.0, device=self.device)
+                expert_kl = self._policy.expert_kl()
+                if expert_kl is not None:
+                    expert_kl_loss = (
+                        self.cfg_train.policy.multimodal.kl_weight * expert_kl
+                    )
+                    total_expert_kl += expert_kl.detach()
+                    for name, value in self._policy.fusion_stats().items():
+                        fusion_sums[name] = fusion_sums.get(name, 0.0) + value
 
                 # Compute pose estimation loss (position + orientation)
                 pose_loss = th.tensor(0.0, device=self.device)
@@ -189,7 +362,13 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     last_batch = batch
 
                 # Combined loss with weights
-                total_loss = action_loss + pose_loss + recon_loss
+                total_loss = (
+                    action_loss
+                    + pose_loss
+                    + recon_loss
+                    + latent_pose_loss
+                    + expert_kl_loss
+                )
 
                 # Backward pass
                 self._optimizer.zero_grad()
@@ -202,6 +381,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 total_action_loss += action_loss
                 total_pose_loss += pose_loss
                 total_recon_loss += recon_loss
+                total_latent_pose_loss += latent_pose_loss.detach()
+                total_expert_kl_loss += expert_kl_loss.detach()
                 num_batches += 1
 
             self._save_reconstructions(batch=last_batch, recons=last_recons, it=it)
@@ -217,6 +398,18 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 bc_stats["pose_rot_err_deg"] = math.degrees(
                     total_pose_rot_err / num_batches
                 )
+            if self._policy.latent_pose_head is not None:
+                bc_stats["latent_pose_pos_err_cm"] = (
+                    100 * total_latent_pose_pos_err / num_batches
+                )
+                bc_stats["latent_pose_yaw_err_deg"] = math.degrees(
+                    total_latent_pose_yaw_err / num_batches
+                )
+
+            if self._policy.multimodal is not None and fusion_sums:
+                bc_stats["expert_kl"] = total_expert_kl.item() / num_batches
+                for name, value in fusion_sums.items():
+                    bc_stats[f"fusion_{name}"] = value / num_batches
 
             if self.logger is not None:
                 self._log_metrics(
@@ -224,6 +417,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     avg_action_loss=total_action_loss / num_batches,
                     avg_pose_loss=total_pose_loss / num_batches,
                     avg_recon_loss=total_recon_loss / num_batches,
+                    avg_latent_pose_loss=total_latent_pose_loss / num_batches,
+                    avg_expert_kl_loss=total_expert_kl_loss / num_batches,
                     current_lr=self._optimizer.param_groups[0]["lr"],
                     fps=(self._num_steps_per_env * self.env.num_envs) / (forward_time),
                     forward_time=forward_time,
@@ -240,14 +435,29 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 if self.logger is not None:
                     self.logger.save_model(path=str(ckpt_path), it=it + 1)
 
-            # Save the best model, by the student alone (preview) if available
-            if self.logger is not None and use_preview:
-                if (it + 1) % preview_interval == 0 and it + 1 < end_iter:
+            # Save the best model, by the student alone (evaluation or preview) if available
+            if self.logger is not None and (use_eval or use_preview):
+                preview_due = (
+                    use_preview
+                    and (it + 1) % preview_interval == 0
+                    and it + 1 < end_iter
+                )
+                eval_due = use_eval and (
+                    (it + 1) % eval_interval == 0 or it + 1 == end_iter
+                )
+                if preview_due:
                     metrics = preview(it)
-                    self._discard_interrupted_episodes()
+                    if not use_eval:
+                        self._update_best_model(
+                            it, score=(metrics["success_rate"], metrics["mean_return"])
+                        )
+                if eval_due:
+                    metrics = evaluate(it)
                     self._update_best_model(
                         it, score=(metrics["success_rate"], metrics["mean_return"])
                     )
+                if preview_due or eval_due:
+                    self._discard_interrupted_episodes()
             elif self.logger is not None and len(self.logger.rewbuffer) > 0:
                 mean_reward = statistics.mean(self.logger.rewbuffer)
                 self._update_best_model(it, score=(-1.0, mean_reward))
@@ -261,6 +471,41 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 f" Iteration = {self._best_model_iter}\n"
                 f" {_format_score(self._best_model_score)}\n"
             )
+
+    def _training_batches(self):
+        """The buffer's mini-batches: shuffled steps, or chunks in time order with a memory."""
+        if not self._policy.has_memory:
+            return self._buffer.get_batches(
+                self.cfg_train.num_mini_batches, self.cfg_train.num_epochs
+            )
+        return self._buffer.get_sequence_batches(
+            num_mini_batches=self.cfg_train.num_mini_batches,
+            num_epochs=self.cfg_train.num_epochs,
+            sequence_length=self._memory_cfg.sequence_length,
+            burn_in=self._memory_cfg.burn_in,
+        )
+
+    def _predict_chunk_actions(
+        self, batch: dict[str, Any]
+    ) -> tuple[th.Tensor, th.Tensor, dict[str, th.Tensor]]:
+        """
+        The student's actions and the action head's inputs on a mini-batch of chunks, and the
+        batch of the trained (after the burn-in) steps, flattened as the memoryless mini-batches.
+        """
+        burn_in = batch["burn_in"]
+        actions, latents = self._policy.sequence(
+            batch["rgb_obs"],
+            batch["robot_pose"],
+            batch["episode_starts"],
+            burn_in,
+            return_latents=True,
+        )
+        trained = {
+            key: value[burn_in:].flatten(0, 1)
+            for key, value in batch.items()
+            if isinstance(value, th.Tensor) and key != "episode_starts"
+        }
+        return actions.flatten(0, 1), latents.flatten(0, 1), trained
 
     def _discard_interrupted_episodes(self) -> None:
         """
@@ -320,6 +565,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
         return pos_loss + quat_loss
 
+    @property
+    def _decoder_in_goal_frame(self) -> bool:
+        return getattr(self._policy, "latent_pose_frame", "world") == "goal"
+
     def _collect_with_rl_teacher(self) -> dict[str, float]:
         """
         Collect experience from environment using stereo rgb images and object poses.
@@ -337,6 +586,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
         sums = dict.fromkeys(
             (
                 "action_error",
+                "action_error_executed",
                 "intervention",
                 "student_norm",
                 "teacher_norm",
@@ -348,36 +598,49 @@ class BehaviorCloningRunner(BasePolicyRunner):
             for _ in range(self._num_steps_per_env):
                 rgb_obs = get_obs_vis()
 
-                # Get teacher action
                 teacher_action = self._teacher(obs).detach()
+                label = teacher_action
+                if self._clip_teacher_actions:
+                    label = teacher_action.clamp(-1.0, 1.0)
 
-                # Get end-effector position
-                robot: BaseManipulator = self.env.manipulator
-                ee_pose = robot.get_tcp_pose()
+                state = self.env.get_state_obs(self._state_obs)
+                object_pose = self.env.get_modality_observation(Modality.OBJECT_POSE)
+                episode_starts = _episode_starts(self.env, like=label)
+                self._buffer.add(
+                    rgb_obs,
+                    state,
+                    object_pose,
+                    label,
+                    episode_starts=episode_starts,
+                    # only the push_t env has a goal yaw; needed only by the decoder in the goal frame
+                    goal_poses=(
+                        goal_planar_pose(self.env)
+                        if self._decoder_in_goal_frame
+                        else None
+                    ),
+                )
 
-                # Get object pose in camera frame
-                # object_pose_camera = self._get_object_pose_in_camera_frame()
-                object_pose = self.env.object.get_pose()
-
-                # Store in buffer
-                self._buffer.add(rgb_obs, ee_pose, object_pose, teacher_action)
-
-                # Step environment with student action
-                student_action = self._policy(rgb_obs.float(), ee_pose.float())
+                student_action = self._student_step(
+                    rgb_obs.float(), state, episode_starts
+                )
 
                 action = student_action
                 if self._use_teacher_mixing:
-                    # Simple Dagger: use student action if its difference with teacher action is less than 0.5
-                    action_diff = th.norm(student_action - teacher_action, dim=-1)
+                    # Simple DAgger: the teacher takes over when the student deviates too much
+                    action_diff = th.norm(student_action - label, dim=-1)
                     condition = (
                         (action_diff < 1.0).unsqueeze(-1).expand_as(student_action)
                     )
-                    action = th.where(condition, student_action, teacher_action)
+                    action = th.where(condition, student_action, label)
                     sums["intervention"] += (action_diff >= 1.0).float().mean().item()
 
                 # on the new states, unlike the action loss on the (trained on) buffer
                 sums["action_error"] += F.mse_loss(
                     student_action, teacher_action
+                ).item()
+                # what the env executes of both: comparable with and without the clipping
+                sums["action_error_executed"] += F.mse_loss(
+                    student_action.clamp(-1.0, 1.0), teacher_action.clamp(-1.0, 1.0)
                 ).item()
                 # the env clamps the actions to [-1, 1]
                 sums["student_norm"] += (
@@ -397,6 +660,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
         n = self._num_steps_per_env
         stats = {
             "action_error_onpolicy": sums["action_error"] / n,
+            "action_error_onpolicy_executed": sums["action_error_executed"] / n,
             # < 1: the student moves less than the teacher, e.g. when its prediction is averaged
             "action_norm_ratio": sums["student_norm"] / max(sums["teacher_norm"], 1e-8),
             "teacher_action_saturation": sums["teacher_saturation"] / n,
@@ -404,6 +668,19 @@ class BehaviorCloningRunner(BasePolicyRunner):
         if self._use_teacher_mixing:
             stats["teacher_intervention_rate"] = sums["intervention"] / n
         return stats
+
+    def _student_step(
+        self, rgb_obs: th.Tensor, state: th.Tensor, episode_starts: th.Tensor
+    ) -> th.Tensor:
+        """The student's actions in the rollouts; a memory's state is carried across iterations."""
+        if not self._policy.has_memory:
+            return self._policy(rgb_obs, state)
+        if self._memory_state is None:
+            self._memory_state = self._policy.initial_memory_state(rgb_obs.shape[0])
+        action, self._memory_state = self._policy.step(
+            rgb_obs, state, self._memory_state, episode_starts
+        )
+        return action
 
     def _compute_recon_loss(
         self, batch: dict[str, th.Tensor]
@@ -490,18 +767,54 @@ class BehaviorCloningRunner(BasePolicyRunner):
         forward_time: float,
         backward_time: float,
         bc_stats: dict[str, float],
+        avg_latent_pose_loss: th.Tensor | None = None,
+        avg_expert_kl_loss: th.Tensor | None = None,
     ) -> None:
-        total_loss = avg_action_loss + avg_pose_loss + avg_recon_loss
+        if avg_latent_pose_loss is None:
+            avg_latent_pose_loss = th.zeros_like(avg_action_loss)
+        if avg_expert_kl_loss is None:
+            avg_expert_kl_loss = th.zeros_like(avg_action_loss)
+        total_loss = (
+            avg_action_loss
+            + avg_pose_loss
+            + avg_recon_loss
+            + avg_latent_pose_loss
+            + avg_expert_kl_loss
+        )
 
         self.logger.writer.add_scalar("Loss/action", avg_action_loss.item(), it)
         self.logger.writer.add_scalar("Loss/pose", avg_pose_loss.item(), it)
         self.logger.writer.add_scalar("Loss/recon", avg_recon_loss.item(), it)
+        if self._policy.latent_pose_head is not None:
+            self.logger.writer.add_scalar(
+                "Loss/latent_pose", avg_latent_pose_loss.item(), it
+            )
+        if self._policy.multimodal is not None and self._policy.multimodal.num_experts:
+            self.logger.writer.add_scalar(
+                "Loss/expert_kl", avg_expert_kl_loss.item(), it
+            )
         self.logger.writer.add_scalar("Loss/total", total_loss.item(), it)
         self.logger.writer.add_scalar("Train/learning_rate", current_lr, it)
         self.logger.writer.add_scalar("Train/buffer_size", self._buffer.size, it)
         self.logger.writer.add_scalar("Perf/fps", fps, it)
         self.logger.writer.add_scalar("Perf/forward_time", forward_time, it)
         self.logger.writer.add_scalar("Perf/backward_time", backward_time, it)
+        if self.device.type == "cuda":
+            gb = 1024**3
+            free, total = th.cuda.mem_get_info(self.device)
+            # all processes' use of the GPU vs this process' tensors (the rest: the simulator,
+            # the renderer and the allocator caches)
+            self.logger.writer.add_scalar("Perf/gpu_used_gb", (total - free) / gb, it)
+            self.logger.writer.add_scalar(
+                "Perf/gpu_torch_peak_gb",
+                th.cuda.max_memory_allocated(self.device) / gb,
+                it,
+            )
+            self.logger.writer.add_scalar(
+                "Perf/gpu_torch_reserved_gb",
+                th.cuda.memory_reserved(self.device) / gb,
+                it,
+            )
 
         for name, value in bc_stats.items():
             self.logger.writer.add_scalar(f"BC/{name}", value, it)
@@ -616,8 +929,36 @@ class BehaviorCloningRunner(BasePolicyRunner):
     def get_inference_policy(self, device: th.device) -> Any:
         return self._policy.to(device)
 
+    @property
+    def best_model_iter(self) -> int:
+        """The `current_iter` of the best model (`model_best.pt`), -1 if none."""
+        return self._best_model_iter
+
+    def load_inference_policy(self, path: Path, device: th.device) -> Any:
+        """A copy of the student with the weights of the checkpoint `path`, in the eval mode."""
+        checkpoint = th.load(path, map_location=device, weights_only=False)
+        policy = copy.deepcopy(self._policy).to(device)
+        policy.load_state_dict(checkpoint["model_state_dict"])
+        return policy.eval()
+
     def export_policy(self, path: Path, filename: str = "policy.pt") -> None:
         raise NotImplementedError()
+
+
+_IMAGE_BUFFER_DTYPES = {"float32": th.float32, "uint8": th.uint8}
+# the rest of the free GPU memory is left for the training (activations, optimizer)
+_BUFFER_MAX_FREE_SHARE = 0.7
+
+
+def _episode_starts(env: BaseEnv, like: th.Tensor) -> th.Tensor:
+    """
+    [num_envs] whether the env's current step is the first of its episode (all False for an env
+    without the episode counter); `like` [num_envs, ...] gives the size and device then.
+    """
+    episode_length = getattr(innermost_env(env), "episode_length_buf", None)
+    if episode_length is None:
+        return th.zeros(like.shape[0], dtype=th.bool, device=like.device)
+    return episode_length == 0
 
 
 def _flatten_dict(d: dict, prefix: str = "") -> dict[str, Any]:
@@ -659,4 +1000,4 @@ def _format_score(score: tuple[float, float]) -> str:
     success_rate, value = score
     if success_rate < 0:
         return f"Mean reward = {value:.2f}"
-    return f"Preview success rate = {success_rate:.3f}, mean return = {value:.2f}"
+    return f"Success rate = {success_rate:.3f}, mean return = {value:.2f}"

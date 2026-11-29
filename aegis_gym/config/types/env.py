@@ -48,6 +48,7 @@ class EnvCfg(BaseCfg):
     env_specific_dict: dict
     # overrides of the Genesis `RigidOptions` (see RIGID_CONTACT_KEYS); None keeps the Genesis defaults
     rigid_contact: dict | None = None
+    obs_lead_s: float = 0.01
 
     def __post_init__(self) -> None:
         validate_rigid_contact(self.rigid_contact)

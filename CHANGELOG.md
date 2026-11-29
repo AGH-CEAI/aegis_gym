@@ -9,6 +9,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [PR-194](https://github.com/AGH-CEAI/aegis_gym/pull/194) - The latent pose decoder in the goal's frame (`bc.policy.latent_pose_frame: goal`, default `world`): the target is the tee relative to the episode's goal (for the randomized goals); the experience buffer stores the goals' x, y, yaw, the training and the policy evaluation measure the errors in the same frame.
+- [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - BC students with a memory (`bc.policy.memory`: `frame_stack`, `gru`, `lstm`, `attention_window`, `hopfield`, optionally `residual`; `identity` is the memoryless student trained on the same chunks, their control; the default `none` keeps the memoryless student and needs no extra package): the memory of the private [`enc_mem_dec`](https://github.com/AGH-CEAI/enc_mem_dec/) package sits between the fused image features (+ `state_obs`) and the action head. The experience buffer stores the episode starts and gives chunks in time order (`sequence_length` steps after a `burn_in` without gradients); the memory state is carried through the rollouts, the preview and the policy evaluation, reset at the first step of each episode.
+- [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - The Push-T's `contact_force` state term of the BC student (`bc.policy.state_obs`): the tared F/T force in the world XY times the env's `force_obs_scale`, as the env's `observe_force` observation; deployable through the gRPC bridge.
+- [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - Optional latent pose decoder of the BC student (`bc.policy.latent_pose_loss_weight`, 0 = off): the tee's planar pose (x, y in dm, sin / cos yaw) from the action head's input, with the `Loss/latent_pose` and `BC/latent_pose_*_err_*` metrics; the policy evaluation records its episode mean errors (`latent_pose_err_cm`, `latent_pose_yaw_err_deg`).
+- [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - Multimodal fusion of the BC student (`bc.policy.multimodal.fusion`: `concat`, `poe`, `gpoe`; the default `none` keeps the vision encoder + fusion + concatenated `state_obs`): an encoder per camera (its `vision_encoder` CNN, pooled) and per `state_obs` entry, then their features concatenated, or Gaussian experts fused by their product or the generalized product (Bartyzel, RA-L 2024), from the private `enc_mem_dec` package; the memory, if any, follows it. The student acts on the joint's mean and trains on a sample; the experts' KL to N(0, I) enters the loss with `kl_weight` (`Loss/expert_kl`, `BC/expert_kl`, the modalities' shares of the joint and gpoe gate weights `BC/fusion_*`).
+- [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - The tee's visible share in a camera image (`aegis_gym/envs/utils/push_t_visibility.py`): points on the tee's top face projected into the camera and read back from its segmentation, and the steps since the tee was last visible, for the analysis of the memory students (the tee pose estimate vs the time it was hidden).
+- [PR-189](https://github.com/AGH-CEAI/aegis_gym/pull/189) - Extended policy evaluation (`PolicyEvaluator`, simulation only): the BC student alone on fixed seeded initial states (`reset_seeded()`), in the nominal domain or with the configured domain randomization (scene and image augmentation) drawn reproducibly from `policy_eval_dr_seed`. During the training every `policy_eval_interval` iterations on `policy_eval_episodes` seeds, selecting `checkpoint_best` by its success rate (instead of the preview); after it, the best and the last model on `policy_eval_final_episodes` held-out seeds. Reports the success rate with its Wilson 95 % CI, the time-out and env flag rates (e.g. `tee_off_table`) and the mean episode metrics to ClearML (`policy_eval*`, the final ones also as single values), with the per-episode results as a CSV artifact for paired comparisons.
+- [PR-189](https://github.com/AGH-CEAI/aegis_gym/pull/189) - Added the `--evaluate-checkpoints` launch arg of `eval.py` (with `--eval-episodes` and `--eval-dr-seed`): evaluates the best (`model_best`) and the last checkpoint of a ClearML training task that isn't published (`--load-rl-task-id`, or `--load-bc-task-id` with `-a bc`) on the held-out seeds, reported to that task as `policy_eval_final_best` / `_last`.
+- [PR-191](https://github.com/AGH-CEAI/aegis_gym/pull/191) - The BC student's non-image inputs (`state_obs`) are the environment's named state terms (`BaseEnv.get_state_obs()`, extended per env) instead of the runner reading the env internals: the generic `tcp_pose` and `teacher_obs`, and the Push-T `reference_offset`, `tee_pose` and `goal_pose` (x, y, sin / cos yaw in the world frame). `state_obs: []` trains an image-only student.
+- [PR-192](https://github.com/AGH-CEAI/aegis_gym/pull/192) - Changed RGB images in torch from float32 type to unit32 and added buffer allocation test to ensure enough VRAM for the whole training.
+- [PR-185](https://github.com/AGH-CEAI/aegis_gym/pull/185) - Initial implementation of admittance control (sim & real).
+- [PR-188](https://github.com/AGH-CEAI/aegis_gym/pull/188) - Added script for playing open loop replay from pre-recorded trajectory.
+
+### Changed
+### Deprecated
+### Removed
+### Fixed
+
+- [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - `eval.py` runs a BC student through `make_visual_bc_policy()` (its configured `state_obs`, was the TCP pose only, and a memory's state), without the autograd graph, and the loaded BC student is in the eval mode (the BatchNorm running statistics, was the acting batch's).
+
+### Security
+
+## [v202610271553]
+
+### Added
+
 - [PR-171](https://github.com/AGH-CEAI/aegis_gym/pull/171) - F/T sensor calibration: measured payload in `robot.yaml`, taring, gravity-compensated reading (also in PlotJuggler), `ctrl_go_to_joints()` and the `scripts/ft_sensor/calibration.py` script for the simulation and the real robot.
 - [PR-179](https://github.com/AGH-CEAI/aegis_gym/pull/179) - The `reacher.yaml` and `push_t.yaml` presets enable the robot domain randomization explicitly.
 - [PR-178](https://github.com/AGH-CEAI/aegis_gym/pull/178) - Added dummy `RosGrpcMesh` and `RosGrpcURDF` objects implementation.
@@ -127,9 +153,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [PR-149](https://github.com/AGH-CEAI/aegis_gym/pull/149) - Fixed spawning the box with a hardcoded size instead of reading it from the config in Reacher task.
 - [PR-142](https://github.com/AGH-CEAI/aegis_gym/pull/142) - Fixed `ConfigManager` silently dropping the default `max_iterations` and the `--debug-record-vis-obs` flag, which forced `--max-iterations` on every run and disabled visual observation recording.
 - [PR-133](https://github.com/AGH-CEAI/aegis_gym/pull/133) - Fixed a typo in `genesis_manipulator.py` in `ctrl_gripper_X()` methods which was blocking more than 2 envs from running.
-
-
-### Security
 
 ## [v202606181210]
 
