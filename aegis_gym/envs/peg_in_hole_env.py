@@ -860,12 +860,13 @@ class PegInHoleEnv(BaseEnv):
         self.force_obs[envs_idx] = 0.0
         active = randomize and self.force_rand_enabled
         self.force_rand_active[envs_idx] = active
+        if not active:
+            self.force_gain[envs_idx] = 1.0
+            return
         low, high = self.force_gain_range
-        self.force_gain[envs_idx] = (
-            low + (high - low) * th.rand(len(envs_idx), device=self.device)
-            if active
-            else 1.0
-        )
+        gain = low + (high - low) * th.rand(len(envs_idx), device=self.device)
+        keep = th.rand(len(envs_idx), device=self.device) >= self.force_dropout
+        self.force_gain[envs_idx] = keep * gain
 
     def _reset_obs_noise(self, envs_idx: th.Tensor, randomize: bool) -> None:
         active = randomize and self.obs_noise_enabled
@@ -906,8 +907,7 @@ class PegInHoleEnv(BaseEnv):
         a = self.force_ema_alpha
         self.force_ema = a * self._contact_force_hole_frame() + (1 - a) * self.force_ema
         noise = th.randn_like(self.force_ema) * self.force_noise
-        keep = th.rand(self.num_envs, device=self.device) >= self.force_dropout
-        randomized = (keep * self.force_gain)[:, None] * (self.force_ema + noise)
+        randomized = self.force_gain[:, None] * (self.force_ema + noise)
         self.force_obs = th.where(
             self.force_rand_active[:, None], randomized, self.force_ema
         )

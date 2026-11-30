@@ -400,7 +400,7 @@ def test_force_randomization_only_with_the_dr():
     assert not env.force_rand_active.any()
 
 
-def test_force_randomization_drops_out_and_scales():
+def test_force_dropout_and_scale_hold_for_the_whole_episode():
     env = _env(
         dr=True,
         env_dict={
@@ -408,12 +408,17 @@ def test_force_randomization_drops_out_and_scales():
             "force_randomization": {"dropout": 0.5, "scale": [2.0, 2.0], "noise": 0.0},
         },
     )
-    _press(env, 10.0)
     th.manual_seed(0)
     seen = set()
-    for _ in range(50):
+    for _ in range(20):
+        env.reset_idx(th.arange(NUM_ENVS))
+        _press(env, 10.0)
         env._update_force_obs()
-        seen.update(round(v, 4) for v in env.force_obs[:, 2].tolist())
+        first = env.force_obs[:, 2].clone()
+        for _ in range(5):
+            env._update_force_obs()
+            assert th.equal(env.force_obs[:, 2], first)
+        seen.update(round(v, 4) for v in first.tolist())
 
     assert seen == {0.0, -20.0}
 
