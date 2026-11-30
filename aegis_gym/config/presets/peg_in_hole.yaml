@@ -67,7 +67,7 @@ env:
   # explicit, a cloned task (or `--episode-length-s`) of another env would bring its own; the
   # longer the episode, the more hovering short of the seat pays
   episode_length_s: 10.0
-  num_obs: 13
+  num_obs: 19
   num_actions: 4
   rigid_contact:
     box_box_detection: True
@@ -78,6 +78,9 @@ env:
     # board of `assets/peg_in_hole/` holds whole tolerance family (2.0 / 1.5 / 1.0 / 0.5 mm
     # per side); training draws the 1.5 mm slot, add others to widen it
     active_slots: [1]
+    control: "admittance"
+    observe_force: True
+    observe_reference: True
 
 dr:
   enabled: True

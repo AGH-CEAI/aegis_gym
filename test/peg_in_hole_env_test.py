@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 import torch as th
 
-from aegis_gym.aux.geom import transform_quat_by_quat
+from aegis_gym.aux.geom import transform_by_quat, transform_quat_by_quat
 from aegis_gym.aux.pih_assets import PihAssetsCfg
 from aegis_gym.aux.pih_assets.assets import CACHE_ENV_VAR
 from aegis_gym.config.config_manager import ConfigManager
@@ -25,8 +25,9 @@ class _Manipulator:
         self.tcp[:, 3] = 1.0
         self.wrench = th.zeros(num_envs, 6)
         self.policy_dt, self.lin, self.ang = policy_dt, lin, ang
-        self.twists = []
+        self.twists, self.deltas = [], []
         self.reset_open_gripper = []
+        self.reference_offset = th.zeros(num_envs, 7)
 
     def get_tcp_pose(self) -> th.Tensor:
         return self.tcp.clone()
@@ -47,6 +48,18 @@ class _Manipulator:
         self.tcp[:, :3] += twist[:, :3] * self.lin * self.policy_dt
         yaw = twist[:, 5] * self.ang * self.policy_dt
         self.tcp[:, 3:] = transform_quat_by_quat(yaw_to_quat(yaw), self.tcp[:, 3:])
+
+    def ctrl_apply_delta_pose_action(self, delta: th.Tensor, open_gripper) -> th.Tensor:
+        """A stiff spring: the TCP follows the reference exactly."""
+        self.deltas.append(delta.clone())
+        self.tcp[:, :3] += delta[:, :3]
+        self.tcp[:, 3:] = transform_quat_by_quat(
+            yaw_to_quat(delta[:, 5]), self.tcp[:, 3:]
+        )
+        return th.zeros(self.tcp.shape[0], dtype=th.bool)
+
+    def get_tcp_reference(self) -> th.Tensor:
+        return self.tcp.clone() + self.reference_offset
 
 
 class _Object:
@@ -314,26 +327,88 @@ def test_hole_noise_shifts_the_observed_tip_the_other_way():
     assert (shifted[:, 0] - obs[:, 0]).tolist() == pytest.approx([-0.002] * NUM_ENVS)
 
 
-def test_the_actor_sees_no_force_the_critic_does():
+def test_the_actor_sees_the_scaled_force_in_the_world():
     env = _env()
+    # the sensor reports in the TCP orientation, which points down: its +Z is the world -Z
     env.manipulator.wrench[:, 2] = 25.0
     env._obs_cache_clear()
     env._update_insertion_state(env.peg.get_pose())
 
     obs = env.get_observations()
 
-    # the tip (3), the yaw (2), the TCP velocity (4) and the previous action (4)
-    assert obs["policy"].shape == (NUM_ENVS, 13)
-    assert not (obs["policy"] == 25.0).any()
+    force = obs["policy"][:, 13:16]
+    expected = th.tensor([0.0, 0.0, -25.0 * env.force_obs_scale]).expand(NUM_ENVS, 3)
+    assert th.allclose(force, expected, atol=1e-5)
     assert (obs[PegInHoleEnv.PRIVILEGED_OBS_GROUP][:, -1] == 25.0).all()
+
+
+def test_the_force_is_observed_in_the_hole_frame():
+    # the hole frame's X is the world's Y
+    env = _env(env_dict={"board_yaw_deg": 90.0})
+    tcp_quat = env.manipulator.get_tcp_pose()[:, 3:]
+    # a world +Y force, expressed in the TCP frame the sensor reports in
+    world = th.tensor([0.0, 10.0, 0.0]).expand(NUM_ENVS, 3)
+    conj = tcp_quat * th.tensor([1.0, -1.0, -1.0, -1.0])
+    env.manipulator.wrench[:, :3] = transform_by_quat(world, conj)
+    env._obs_cache_clear()
+
+    force = env.get_observations()["policy"][:, 13:16] / env.force_obs_scale
+
+    assert th.allclose(
+        force, th.tensor([10.0, 0.0, 0.0]).expand(NUM_ENVS, 3), atol=1e-4
+    )
 
 
 def test_observation_groups():
     env = _env()
     obs = env.get_observations()
 
-    assert obs["policy"].shape == (NUM_ENVS, 13)
+    # tip 3, yaw 2, TCP velocity 4, previous action 4, force 3
+    assert obs["policy"].shape == (NUM_ENVS, 16)
+    assert env.num_obs == 16
     assert obs[PegInHoleEnv.PRIVILEGED_OBS_GROUP].shape == (NUM_ENVS, 12)
+    assert _env(env_dict={"observe_force": False}).num_obs == 13
+
+
+def test_admittance_observes_the_reference_offset():
+    env = _env(env_dict={"control": "admittance"})
+    env.manipulator.reference_offset[:, 2] = -0.004  # pressed 4 mm into the contact
+    env._obs_cache_clear()
+
+    obs = env.get_observations()["policy"]
+
+    assert obs.shape == (NUM_ENVS, 19)
+    assert th.allclose(obs[:, 16:19], th.tensor([0.0, 0.0, -0.004]).expand(NUM_ENVS, 3))
+
+
+def test_admittance_moves_the_reference_by_the_action():
+    env = _env(env_dict={"control": "admittance", "ema_factor": 1.0})
+    actions = th.tensor([[0.5, 0.0, -1.0, 1.0]]).repeat(NUM_ENVS, 1)
+
+    env.step(actions)
+
+    delta = env.manipulator.deltas[-1]
+    max_lin = env.max_linear_speed * env.policy_dt
+    max_ang = env.max_angular_speed * env.policy_dt
+    assert not env.manipulator.twists
+    assert th.allclose(delta[:, :3], actions[:, :3] * max_lin, atol=1e-6)
+    assert th.allclose(delta[:, 5], actions[:, 3] * max_ang, atol=1e-6)
+    # the TCP is vertical, nothing to hold
+    assert delta[:, 3:5].abs().max().item() < 1e-6
+
+
+def test_oracle_inserts_the_peg_with_the_admittance():
+    env = _env(env_dict={"control": "admittance"})
+    for _ in range(env.max_episode_length):
+        _, _, _, extras = env.step(env.scripted_action())
+        if extras["success"].all():
+            break
+    assert extras["success"].all()
+
+
+def test_unknown_control_is_rejected():
+    with pytest.raises(ValueError, match="control"):
+        _env(env_dict={"control": "torque"})
 
 
 def test_seated_peg_is_a_success_in_all_stages():

@@ -160,6 +160,25 @@ class PegInHoleEnv(BaseEnv):
         self.hole_noise_xy = noise["xy"]
         self.hole_noise_yaw = math.radians(noise["yaw_deg"])
 
+        self.control = env_dict["control"]
+        if self.control not in ("velocity", "admittance"):
+            raise ValueError(
+                f"Unknown peg_in_hole control `{self.control}`; use `velocity` or `admittance`."
+            )
+        self.observe_force = env_dict["observe_force"]
+        self.force_obs_scale = env_dict["force_obs_scale"]
+        self.observe_reference = (
+            self.control == "admittance" and env_dict["observe_reference"]
+        )
+        expected_obs = self._agent_obs_dim()
+        if self.num_obs != expected_obs:
+            get_logger("PegInHoleEnv").warning(
+                f"Ignoring `num_obs={self.num_obs}`: the actor observes {expected_obs} values "
+                f"(control `{self.control}`, observe_force={self.observe_force}, "
+                f"observe_reference={self.observe_reference})."
+            )
+            self.num_obs = expected_obs
+
         self.ema_factor = env_dict["ema_factor"]
         self.tcp_hold_rot_gain = env_dict["tcp_hold_rot_gain"]
         workspace = env_dict["workspace"]
@@ -218,6 +237,13 @@ class PegInHoleEnv(BaseEnv):
             # constant offset of the observed hole pose per episode (the pose estimation error),
             # uniform in +-range, only with the domain randomization
             "hole_pose_noise": {"enabled": True, "xy": 0.002, "yaw_deg": 2.0},
+            # `velocity` or `admittance` (A1)
+            "control": "velocity",
+            # [m/N] force scaled to the A1 spring deflection (1 / K)
+            "observe_force": True,
+            "force_obs_scale": 0.002,
+            # admittance only
+            "observe_reference": True,
             # weight of the new action in its exponential moving average, 1.0 disables it
             "ema_factor": 0.2,
             # P gain [1/s] of holding the roll and pitch of the TCP
@@ -235,8 +261,7 @@ class PegInHoleEnv(BaseEnv):
             # the insertion gates: exp(-d_xy / gate_xy_scale) and |yaw error| < gate_yaw_deg
             "gate_xy_scale": 0.01,
             "gate_yaw_deg": 3.0,
-            # [N] read in the simulation; the critic gets it, the actor not yet
-            "force": {"limit": 60.0},
+            "force": {"limit": 60.0},  # [N]
             "tilt_limit_deg": 7.0,
             # off: a seated peg keeps collecting the stage bonuses until the time out, so the
             # finished insertion beats any hovering before it
@@ -557,10 +582,13 @@ class PegInHoleEnv(BaseEnv):
         self.actions = (
             self.ema_factor * self.raw_actions + (1 - self.ema_factor) * self.actions
         )
-        tcp_twist = self._action_to_tcp_twist(self.actions)
-
         self._scene.pre_step()
-        self.manipulator.ctrl_apply_vel_action(tcp_twist, open_gripper=False)
+        if self.control == "admittance":
+            tcp_delta = self._action_to_tcp_delta(self.actions)
+            self.manipulator.ctrl_apply_delta_pose_action(tcp_delta, open_gripper=False)
+        else:
+            tcp_twist = self._action_to_tcp_twist(self.actions)
+            self.manipulator.ctrl_apply_vel_action(tcp_twist, open_gripper=False)
         self._scene.step()
 
         self._update_tcp_velocity()
@@ -610,6 +638,28 @@ class PegInHoleEnv(BaseEnv):
         )
         tcp_twist[:, 5] = actions[:, 3]
         return th.clamp(tcp_twist, min=-1.0, max=1.0)
+
+    def _action_to_tcp_delta(self, actions: th.Tensor) -> th.Tensor:
+        """[N, 4] action -> [N, 6] admittance reference step; roll and pitch held on the reference."""
+        reference = self.manipulator.get_tcp_reference()
+        linear = self._limit_action_to_workspace(actions[:, :3], tcp_pose=reference)
+        max_lin = self.max_linear_speed * self.policy_dt
+        max_ang = self.max_angular_speed * self.policy_dt
+        upright = yaw_to_quat(self._tcp_yaw(reference[:, 3:]))
+        hold_quat = transform_quat_by_quat(
+            upright, self.tcp_down_quat.expand_as(upright)
+        )
+        rot_err = quat_to_rotvec_error(hold_quat, reference[:, 3:])
+
+        delta = th.zeros(self.num_envs, 6, device=self.device, dtype=th.float32)
+        delta[:, :3] = linear * max_lin
+        delta[:, 3:5] = th.clamp(
+            self.tcp_hold_rot_gain * rot_err[:, :2] * self.policy_dt,
+            min=-max_ang,
+            max=max_ang,
+        )
+        delta[:, 5] = actions[:, 3] * max_ang
+        return delta
 
     def _limit_action_to_workspace(
         self, linear: th.Tensor, tcp_pose: th.Tensor
@@ -747,7 +797,33 @@ class PegInHoleEnv(BaseEnv):
             # with the velocity, the previous action also exposes the servo tracking error
             self.actions,
         ]
+        if self.observe_force:
+            obs_components.append(self._observe_contact_force(obs[Modality.TCP_POSE]))
+        if self.observe_reference:
+            obs_components.append(
+                self._observe_reference_offset(obs[Modality.TCP_POSE])
+            )
         return th.cat(obs_components, dim=-1)
+
+    def _agent_obs_dim(self) -> int:
+        """tip 3, yaw 2, velocity 4, action 4, force 3, reference offset 3."""
+        return 13 + 3 * self.observe_force + 3 * self.observe_reference
+
+    def _to_hole_frame(self, vec: th.Tensor) -> th.Tensor:
+        """[N, 3] world vectors in the estimated hole frame."""
+        yaw = self.hole_yaw + self.hole_obs_offset[:, 2]
+        return th.cat([self._rotate_xy(vec[:, :2], -yaw), vec[:, 2:]], dim=-1)
+
+    def _observe_contact_force(self, tcp_pose: th.Tensor) -> th.Tensor:
+        """[N, 3] scaled F/T force in the hole frame; the sensor reports in the TCP orientation."""
+        force_tcp = self.get_modality_observation(Modality.TCP_WRENCH)[:, :3]
+        force = transform_by_quat(force_tcp, tcp_pose[:, 3:])
+        return self._to_hole_frame(force) * self.force_obs_scale
+
+    def _observe_reference_offset(self, tcp_pose: th.Tensor) -> th.Tensor:
+        """[N, 3] commanded minus measured TCP position."""
+        offset = self.manipulator.get_tcp_reference()[:, :3] - tcp_pose[:, :3]
+        return self._to_hole_frame(offset)
 
     def _build_privileged_observations(self) -> th.Tensor:
         """The true state for the critic, which never runs on the robot."""
