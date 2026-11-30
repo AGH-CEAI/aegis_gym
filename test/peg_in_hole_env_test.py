@@ -50,7 +50,6 @@ class _Manipulator:
         self.tcp[:, 3:] = transform_quat_by_quat(yaw_to_quat(yaw), self.tcp[:, 3:])
 
     def ctrl_apply_delta_pose_action(self, delta: th.Tensor, open_gripper) -> th.Tensor:
-        """A stiff spring: the TCP follows the reference exactly."""
         self.deltas.append(delta.clone())
         self.tcp[:, :3] += delta[:, :3]
         self.tcp[:, 3:] = transform_quat_by_quat(
@@ -329,7 +328,6 @@ def test_hole_noise_shifts_the_observed_tip_the_other_way():
 
 def test_the_actor_sees_the_scaled_force_in_the_world():
     env = _env(env_dict={"force_ema_alpha": 1.0})
-    # the sensor reports in the TCP orientation, which points down: its +Z is the world -Z
     env.manipulator.wrench[:, 2] = 25.0
     env._obs_cache_clear()
     env._update_insertion_state(env.peg.get_pose())
@@ -337,24 +335,22 @@ def test_the_actor_sees_the_scaled_force_in_the_world():
 
     obs = env.get_observations()
 
-    force = obs["policy"][:, 13:16]
+    force = obs["policy"][:, 9:12]
     expected = th.tensor([0.0, 0.0, -25.0 * env.force_obs_scale]).expand(NUM_ENVS, 3)
     assert th.allclose(force, expected, atol=1e-5)
     assert (obs[PegInHoleEnv.PRIVILEGED_OBS_GROUP][:, -1] == 25.0).all()
 
 
 def test_the_force_is_observed_in_the_hole_frame():
-    # the hole frame's X is the world's Y
     env = _env(env_dict={"board_yaw_deg": 90.0, "force_ema_alpha": 1.0})
     tcp_quat = env.manipulator.get_tcp_pose()[:, 3:]
-    # a world +Y force, expressed in the TCP frame the sensor reports in
     world = th.tensor([0.0, 10.0, 0.0]).expand(NUM_ENVS, 3)
     conj = tcp_quat * th.tensor([1.0, -1.0, -1.0, -1.0])
     env.manipulator.wrench[:, :3] = transform_by_quat(world, conj)
     env._obs_cache_clear()
     env._update_force_obs()
 
-    force = env.get_observations()["policy"][:, 13:16] / env.force_obs_scale
+    force = env.get_observations()["policy"][:, 9:12] / env.force_obs_scale
 
     assert th.allclose(
         force, th.tensor([10.0, 0.0, 0.0]).expand(NUM_ENVS, 3), atol=1e-4
@@ -362,7 +358,6 @@ def test_the_force_is_observed_in_the_hole_frame():
 
 
 def _press(env: PegInHoleEnv, newtons: float) -> None:
-    """A constant world -Z contact force (the sensor's +Z, the TCP points down)."""
     env.manipulator.wrench[:, 2] = newtons
     env._obs_cache_clear()
 
@@ -397,7 +392,6 @@ def test_force_randomization_only_with_the_dr():
     assert env.force_rand_active.all()
     low, high = env.force_gain_range
     assert ((env.force_gain >= low) & (env.force_gain <= high)).all()
-    # the seeded reset (the policy preview) is nominal
     env.reset_seeded(th.arange(NUM_ENVS), [1, 2, 3, 4])
     assert not env.force_rand_active.any()
 
@@ -417,7 +411,6 @@ def test_force_randomization_drops_out_and_scales():
         env._update_force_obs()
         seen.update(round(v, 4) for v in env.force_obs[:, 2].tolist())
 
-    # either dropped out or the gain 2 times the force
     assert seen == {0.0, -20.0}
 
 
@@ -425,7 +418,6 @@ def test_observation_groups():
     env = _env()
     obs = env.get_observations()
 
-    # tip 3, yaw 2, TCP velocity 4, previous action 4, force 3
     assert obs["policy"].shape == (NUM_ENVS, 16)
     assert env.num_obs == 16
     assert obs[PegInHoleEnv.PRIVILEGED_OBS_GROUP].shape == (NUM_ENVS, 12)
@@ -434,13 +426,13 @@ def test_observation_groups():
 
 def test_admittance_observes_the_reference_offset():
     env = _env(env_dict={"control": "admittance"})
-    env.manipulator.reference_offset[:, 2] = -0.004  # pressed 4 mm into the contact
+    env.manipulator.reference_offset[:, 2] = -0.004
     env._obs_cache_clear()
 
     obs = env.get_observations()["policy"]
 
     assert obs.shape == (NUM_ENVS, 19)
-    assert th.allclose(obs[:, 16:19], th.tensor([0.0, 0.0, -0.004]).expand(NUM_ENVS, 3))
+    assert th.allclose(obs[:, 12:15], th.tensor([0.0, 0.0, -0.004]).expand(NUM_ENVS, 3))
 
 
 def test_admittance_moves_the_reference_by_the_action():
@@ -455,7 +447,6 @@ def test_admittance_moves_the_reference_by_the_action():
     assert not env.manipulator.twists
     assert th.allclose(delta[:, :3], actions[:, :3] * max_lin, atol=1e-6)
     assert th.allclose(delta[:, 5], actions[:, 3] * max_ang, atol=1e-6)
-    # the TCP is vertical, nothing to hold
     assert delta[:, 3:5].abs().max().item() < 1e-6
 
 
@@ -473,6 +464,25 @@ def test_unknown_control_is_rejected():
         _env(env_dict={"control": "torque"})
 
 
+def test_the_previous_action_is_observed_last():
+    env = _env(env_dict={"control": "admittance", "ema_factor": 1.0})
+    actions = th.tensor([[0.5, -0.25, -1.0, 0.75]]).repeat(NUM_ENVS, 1)
+
+    obs, _, _, _ = env.step(actions)
+
+    assert th.allclose(obs["policy"][:, -4:], actions)
+
+
+def test_action_penalties_use_the_smoothed_action():
+    env = _env()
+    env.step(th.ones(NUM_ENVS, 4))
+    smoothed = env.ema_factor * th.ones(4)
+
+    assert env.raw_actions[0].tolist() == [1.0] * 4
+    assert env._reward_action()[0].item() == pytest.approx(-smoothed.norm().item())
+    assert env._reward_action_rate()[0].item() == pytest.approx(-smoothed.norm().item())
+
+
 def test_seated_peg_is_a_success_in_all_stages():
     env = _env()
     hole = env.hole_pos[0]
@@ -485,7 +495,6 @@ def test_seated_peg_is_a_success_in_all_stages():
     assert env.depth[0].item() == pytest.approx(env.seated_depth)
     for stage in ("engaged", "half", "seated"):
         assert env._in_stage(stage).all()
-    # the squashing peaks at 1 / (2 + b)
     assert env._reward_align_xy()[0].item() == pytest.approx(0.25, abs=1e-4)
     assert env._reward_insert_z()[0].item() == pytest.approx(1 / 3, abs=1e-4)
 
@@ -511,7 +520,6 @@ def test_insertion_reward_is_gated_by_the_yaw():
 
 
 def test_insertion_pays_down_to_the_full_seat():
-    # the hovering of the first run stopped short of the success depth: deeper has to pay more
     env = _env()
     env.xy_err[:] = 0.0
     env.yaw_err[:] = 0.0
@@ -523,7 +531,6 @@ def test_insertion_pays_down_to_the_full_seat():
 
 
 def test_actions_keep_the_tips_in_the_workspace():
-    # the hole frame's X is the world's Y
     env = _env(env_dict={"board_yaw_deg": 90.0})
     # move the tips onto the -X workspace edge of the hole frame
     tcp = env.manipulator.get_tcp_pose()
@@ -543,12 +550,11 @@ def test_oracle_policy_inserts_the_peg_and_stays_seated():
     env = _env()
     for _ in range(env.max_episode_length):
         _, _, dones, extras = env.step(env.scripted_action())
-        assert not dones.any()  # the success doesn't end the episode
+        assert not dones.any()
         if extras["success"].all():
             break
     assert extras["success"].all()
 
-    # the seated peg keeps collecting the stage bonuses
     _, reward, _, extras = env.step(env.scripted_action())
     assert extras["success"].all()
     stages = sum(env.reward_scales[f"stage_{s}"] for s in ("engaged", "half", "seated"))

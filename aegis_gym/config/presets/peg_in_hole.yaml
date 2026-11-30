@@ -64,8 +64,6 @@ logger:
   enable_policy_preview: True
 
 env:
-  # explicit, a cloned task (or `--episode-length-s`) of another env would bring its own; the
-  # longer the episode, the more hovering short of the seat pays
   episode_length_s: 10.0
   num_obs: 19
   num_actions: 4

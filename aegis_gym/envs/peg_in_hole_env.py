@@ -203,13 +203,8 @@ class PegInHoleEnv(BaseEnv):
     @classmethod
     def get_default_env_specific_dict(cls) -> dict:
         return {
-            # The decoupled, gated reward of InsertAnything (arXiv 2609.24511, Sec. 2.2): the XY
-            # and yaw alignment pay everywhere, the insertion only when aligned, and the per step
-            # stage bonuses at 3 depths in the hole. The insertion pays down to the full seat,
-            # so stopping short of it never is an optimum.
             "reward_scales": {
                 "align_xy": 2.5,
-                # 0.0 for a peg of rotational symmetry (round)
                 "align_yaw": 2.5,
                 "insert_z": 2.5,
                 "stage_engaged": 1.0,
@@ -217,8 +212,6 @@ class PegInHoleEnv(BaseEnv):
                 "stage_seated": 1.0,
                 "action": 0.05,
                 "action_rate": 0.1,
-                # one-off penalty when exceeding the force limit, which ends the episode; a
-                # safety net of ours, not of InsertAnything
                 "force_limit_penalty": 50.0,
             },
             # overrides of `assets/peg_in_hole/nominal.yaml` (e.g. {"board": {"clearances":
@@ -243,17 +236,11 @@ class PegInHoleEnv(BaseEnv):
             # constant offset of the observed hole pose per episode (the pose estimation error),
             # uniform in +-range, only with the domain randomization
             "hole_pose_noise": {"enabled": True, "xy": 0.002, "yaw_deg": 2.0},
-            # `velocity` or `admittance` (A1)
             "control": "velocity",
-            # [m/N] force scaled to the A1 spring deflection (1 / K)
             "observe_force": True,
             "force_obs_scale": 0.002,
-            # admittance only
             "observe_reference": True,
-            # InsertAnything (Eq. 6): EMA of the observed force, 1.0 disables it
             "force_ema_alpha": 0.25,
-            # InsertAnything (Table S2), with the DR only: m * s * (EMA + noise), m dropped out per
-            # step, s drawn per episode, noise [N] per axis
             "force_randomization": {
                 "enabled": True,
                 "dropout": 0.3,
@@ -268,19 +255,12 @@ class PegInHoleEnv(BaseEnv):
             # than `exit_margin` (pushed by contacts) ends the episode. Lower bound has to reach
             # seated depth of the assets, env checks it.
             "workspace": {"xy": 0.04, "z": [-0.03, 0.08], "exit_margin": 0.01},
-            # the depths of the stage bonuses as fractions of the seated depth, the tips within
-            # the clearance; the seated stage is the success
             "stage_depth_ratio": {"engaged": 0.1, "half": 0.45, "seated": 0.96},
-            # shapes (k, b) of the squashing 1 / (exp(k d) + b + exp(-k d)), d in [m] and [rad];
-            # yaw softer than xy, k = 50 /rad would vanish past ~5 deg of the +-45 deg start
             "squash": {"xy": [50.0, 2.0], "yaw": [5.0, 2.0], "z": [50.0, 1.0]},
-            # the insertion gates: exp(-d_xy / gate_xy_scale) and |yaw error| < gate_yaw_deg
             "gate_xy_scale": 0.01,
             "gate_yaw_deg": 3.0,
-            "force": {"limit": 60.0},  # [N]
+            "force": {"limit": 60.0},
             "tilt_limit_deg": 7.0,
-            # off: a seated peg keeps collecting the stage bonuses until the time out, so the
-            # finished insertion beats any hovering before it
             "terminate_on_success": False,
         }
 
@@ -372,7 +352,6 @@ class PegInHoleEnv(BaseEnv):
             [[x, y, 0.0] for x, y in leg_offsets(cfg)], device=dev
         )  # [L, 3]
         self.peg_insertion_point = self.peg_tips.mean(dim=0)  # [3]
-        # the tips on the hole floor, or the peg in to its full leg length
         self.seated_depth = min(cfg.board.depth, cfg.peg.leg_length)
         self.stage_depth = {
             name: ratio * self.seated_depth
@@ -429,7 +408,7 @@ class PegInHoleEnv(BaseEnv):
         self.hole_obs_offset = zeros(3)
 
         self.actions = zeros(self._ACTION_DIM)  # smoothed, applied
-        self.last_raw_actions = zeros(self._ACTION_DIM)
+        self.last_actions = zeros(self._ACTION_DIM)
         self.raw_actions = zeros(self._ACTION_DIM)
         self.last_tcp_pose = zeros(7)
         self.tcp_lin_vel = zeros(3)
@@ -442,7 +421,6 @@ class PegInHoleEnv(BaseEnv):
         self.depth = zeros()
         self.force_norm = zeros()
         self.tilt = zeros()
-        # the actor's force [N] in the hole frame: its EMA and the observed value
         self.force_ema = zeros(3)
         self.force_obs = zeros(3)
         self.force_gain = th.ones(n, device=dev)
@@ -536,7 +514,7 @@ class PegInHoleEnv(BaseEnv):
 
         self.actions[envs_idx] = 0.0
         self.raw_actions[envs_idx] = 0.0
-        self.last_raw_actions[envs_idx] = 0.0
+        self.last_actions[envs_idx] = 0.0
         self.tcp_lin_vel[envs_idx] = 0.0
         self.tcp_yaw_rate[envs_idx] = 0.0
         self.last_tcp_pose[envs_idx] = tcp_pose
@@ -601,6 +579,7 @@ class PegInHoleEnv(BaseEnv):
         self.episode_length_buf += 1
 
         self.raw_actions = th.clamp(actions, min=-1.0, max=1.0)
+        self.last_actions = self.actions.clone()
         self.actions = (
             self.ema_factor * self.raw_actions + (1 - self.ema_factor) * self.actions
         )
@@ -629,7 +608,6 @@ class PegInHoleEnv(BaseEnv):
             rew = reward_func() * self.reward_scales[name]
             reward += rew
             self.episode_sums[name] += rew
-        self.last_raw_actions = self.raw_actions.clone()
 
         # check env termination
         env_reset_idx = self._is_episode_complete()
@@ -663,7 +641,6 @@ class PegInHoleEnv(BaseEnv):
         return th.clamp(tcp_twist, min=-1.0, max=1.0)
 
     def _action_to_tcp_delta(self, actions: th.Tensor) -> th.Tensor:
-        """[N, 4] action -> [N, 6] admittance reference step; roll and pitch held on the reference."""
         reference = self.manipulator.get_tcp_reference()
         linear = self._limit_action_to_workspace(actions[:, :3], tcp_pose=reference)
         max_lin = self.max_linear_speed * self.policy_dt
@@ -753,7 +730,6 @@ class PegInHoleEnv(BaseEnv):
         return th.cat([self._rotate_xy(rel[..., :2], -hole_yaw), rel[..., 2:]], dim=-1)
 
     def _in_stage(self, name: str) -> th.Tensor:
-        """[N] bool: the tips past the `name` stage depth, within the clearance of the hole."""
         return (self.depth >= self.stage_depth[name]) & (self.xy_err < self.clearance)
 
     def _is_episode_complete(self) -> th.Tensor:
@@ -817,8 +793,6 @@ class PegInHoleEnv(BaseEnv):
             self._yaw_features(yaw_est),  # yaw error w.r.t. the estimated hole
             self.tcp_lin_vel,
             self.tcp_yaw_rate[:, None],
-            # with the velocity, the previous action also exposes the servo tracking error
-            self.actions,
         ]
         if self.observe_force:
             obs_components.append(self.force_obs * self.force_obs_scale)
@@ -826,25 +800,22 @@ class PegInHoleEnv(BaseEnv):
             obs_components.append(
                 self._observe_reference_offset(obs[Modality.TCP_POSE])
             )
+        obs_components.append(self.actions)
         return th.cat(obs_components, dim=-1)
 
     def _agent_obs_dim(self) -> int:
-        """tip 3, yaw 2, velocity 4, action 4, force 3, reference offset 3."""
         return 13 + 3 * self.observe_force + 3 * self.observe_reference
 
     def _to_hole_frame(self, vec: th.Tensor) -> th.Tensor:
-        """[N, 3] world vectors in the estimated hole frame."""
         yaw = self.hole_yaw + self.hole_obs_offset[:, 2]
         return th.cat([self._rotate_xy(vec[:, :2], -yaw), vec[:, 2:]], dim=-1)
 
     def _contact_force_hole_frame(self) -> th.Tensor:
-        """[N, 3] F/T force [N] in the hole frame; the sensor reports in the TCP orientation."""
         tcp_quat = self.get_modality_observation(Modality.TCP_POSE)[:, 3:]
         force_tcp = self.get_modality_observation(Modality.TCP_WRENCH)[:, :3]
         return self._to_hole_frame(transform_by_quat(force_tcp, tcp_quat))
 
     def _reset_force_obs(self, envs_idx: th.Tensor, randomize: bool) -> None:
-        """Restarts the EMA from zero (the sensor is tared in free space) and draws the gain."""
         self.force_ema[envs_idx] = 0.0
         self.force_obs[envs_idx] = 0.0
         active = randomize and self.force_rand_enabled
@@ -857,7 +828,6 @@ class PegInHoleEnv(BaseEnv):
         )
 
     def _update_force_obs(self) -> None:
-        """Once per step, so the repeated `get_observations()` see the same draw."""
         a = self.force_ema_alpha
         self.force_ema = a * self._contact_force_hole_frame() + (1 - a) * self.force_ema
         noise = th.randn_like(self.force_ema) * self.force_noise
@@ -868,7 +838,6 @@ class PegInHoleEnv(BaseEnv):
         )
 
     def _observe_reference_offset(self, tcp_pose: th.Tensor) -> th.Tensor:
-        """[N, 3] commanded minus measured TCP position."""
         offset = self.manipulator.get_tcp_reference()[:, :3] - tcp_pose[:, :3]
         return self._to_hole_frame(offset)
 
@@ -923,7 +892,6 @@ class PegInHoleEnv(BaseEnv):
         return th.clamp(actions, min=-1.0, max=1.0)
 
     def _squash(self, name: str, d: th.Tensor) -> th.Tensor:
-        """1 / (exp(k d) + b + exp(-k d)): peaks at d = 0 with 1 / (2 + b), sharper with k."""
         k, b = self.squash[name]
         return 1 / (th.exp(k * d) + b + th.exp(-k * d))
 
@@ -934,8 +902,6 @@ class PegInHoleEnv(BaseEnv):
         return self._squash("yaw", self.yaw_err.abs())
 
     def _reward_insert_z(self) -> th.Tensor:
-        # the distance to the full seat, not to a success threshold, so every mm down pays;
-        # gated by the alignment, so pressing down next to the hole doesn't
         d_z = th.clamp(self.seated_depth - self.depth, min=0.0)
         gate_xy = th.exp(-self.xy_err / self.gate_xy_scale)
         gate_yaw = (self.yaw_err.abs() < self.gate_yaw).float()
@@ -951,10 +917,10 @@ class PegInHoleEnv(BaseEnv):
         return self._in_stage("seated").float()
 
     def _reward_action(self) -> th.Tensor:
-        return -th.linalg.vector_norm(self.raw_actions, dim=-1)
+        return -th.linalg.vector_norm(self.actions, dim=-1)
 
     def _reward_action_rate(self) -> th.Tensor:
-        return -th.linalg.vector_norm(self.raw_actions - self.last_raw_actions, dim=-1)
+        return -th.linalg.vector_norm(self.actions - self.last_actions, dim=-1)
 
     def _reward_force_limit_penalty(self) -> th.Tensor:
         # divided by dt, so the scale is the penalty of the episode ending step
