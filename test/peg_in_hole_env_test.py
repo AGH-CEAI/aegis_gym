@@ -328,11 +328,12 @@ def test_hole_noise_shifts_the_observed_tip_the_other_way():
 
 
 def test_the_actor_sees_the_scaled_force_in_the_world():
-    env = _env()
+    env = _env(env_dict={"force_ema_alpha": 1.0})
     # the sensor reports in the TCP orientation, which points down: its +Z is the world -Z
     env.manipulator.wrench[:, 2] = 25.0
     env._obs_cache_clear()
     env._update_insertion_state(env.peg.get_pose())
+    env._update_force_obs()
 
     obs = env.get_observations()
 
@@ -344,19 +345,47 @@ def test_the_actor_sees_the_scaled_force_in_the_world():
 
 def test_the_force_is_observed_in_the_hole_frame():
     # the hole frame's X is the world's Y
-    env = _env(env_dict={"board_yaw_deg": 90.0})
+    env = _env(env_dict={"board_yaw_deg": 90.0, "force_ema_alpha": 1.0})
     tcp_quat = env.manipulator.get_tcp_pose()[:, 3:]
     # a world +Y force, expressed in the TCP frame the sensor reports in
     world = th.tensor([0.0, 10.0, 0.0]).expand(NUM_ENVS, 3)
     conj = tcp_quat * th.tensor([1.0, -1.0, -1.0, -1.0])
     env.manipulator.wrench[:, :3] = transform_by_quat(world, conj)
     env._obs_cache_clear()
+    env._update_force_obs()
 
     force = env.get_observations()["policy"][:, 13:16] / env.force_obs_scale
 
     assert th.allclose(
         force, th.tensor([10.0, 0.0, 0.0]).expand(NUM_ENVS, 3), atol=1e-4
     )
+
+
+def _press(env: PegInHoleEnv, newtons: float) -> None:
+    """A constant world -Z contact force (the sensor's +Z, the TCP points down)."""
+    env.manipulator.wrench[:, 2] = newtons
+    env._obs_cache_clear()
+
+
+def test_the_force_is_smoothed_by_the_ema():
+    env = _env()
+    _press(env, 20.0)
+
+    for k in range(1, 4):
+        env._update_force_obs()
+        expected = -20.0 * (1 - (1 - env.force_ema_alpha) ** k)
+        assert env.force_obs[:, 2].tolist() == pytest.approx([expected] * NUM_ENVS)
+
+
+def test_the_reset_restarts_the_force_ema():
+    env = _env()
+    _press(env, 20.0)
+    env._update_force_obs()
+
+    env.reset_idx(th.tensor([1]))
+
+    assert env.force_ema[1].abs().max().item() == 0.0
+    assert env.force_ema[0, 2].item() < 0.0
 
 
 def test_observation_groups():

@@ -167,6 +167,7 @@ class PegInHoleEnv(BaseEnv):
             )
         self.observe_force = env_dict["observe_force"]
         self.force_obs_scale = env_dict["force_obs_scale"]
+        self.force_ema_alpha = env_dict["force_ema_alpha"]
         self.observe_reference = (
             self.control == "admittance" and env_dict["observe_reference"]
         )
@@ -244,6 +245,8 @@ class PegInHoleEnv(BaseEnv):
             "force_obs_scale": 0.002,
             # admittance only
             "observe_reference": True,
+            # InsertAnything (Eq. 6): EMA of the observed force, 1.0 disables it
+            "force_ema_alpha": 0.25,
             # weight of the new action in its exponential moving average, 1.0 disables it
             "ema_factor": 0.2,
             # P gain [1/s] of holding the roll and pitch of the TCP
@@ -426,6 +429,9 @@ class PegInHoleEnv(BaseEnv):
         self.depth = zeros()
         self.force_norm = zeros()
         self.tilt = zeros()
+        # the actor's force [N] in the hole frame: its EMA and the observed value
+        self.force_ema = zeros(3)
+        self.force_obs = zeros(3)
 
         self.success_buf = th.zeros(n, dtype=th.bool, device=dev)
         self.engaged_buf = th.zeros_like(self.success_buf)
@@ -487,6 +493,7 @@ class PegInHoleEnv(BaseEnv):
         self.hole_obs_offset[envs_idx] = 0.0
         if randomize_domain and self.hole_noise_enabled:
             self._randomize_hole_obs_offset(envs_idx)
+        self._reset_force_obs(envs_idx)
 
         # fill extras
         self.extras["episode"] = {
@@ -593,6 +600,7 @@ class PegInHoleEnv(BaseEnv):
 
         self._update_tcp_velocity()
         self._update_insertion_state(peg_pose=self.peg.get_pose())
+        self._update_force_obs()
         self.success_buf = self._in_stage("seated")
         self.engaged_buf |= self._in_stage("engaged")
         self.force_limit_buf = self.force_norm > self.force_limit
@@ -798,7 +806,7 @@ class PegInHoleEnv(BaseEnv):
             self.actions,
         ]
         if self.observe_force:
-            obs_components.append(self._observe_contact_force(obs[Modality.TCP_POSE]))
+            obs_components.append(self.force_obs * self.force_obs_scale)
         if self.observe_reference:
             obs_components.append(
                 self._observe_reference_offset(obs[Modality.TCP_POSE])
@@ -814,11 +822,22 @@ class PegInHoleEnv(BaseEnv):
         yaw = self.hole_yaw + self.hole_obs_offset[:, 2]
         return th.cat([self._rotate_xy(vec[:, :2], -yaw), vec[:, 2:]], dim=-1)
 
-    def _observe_contact_force(self, tcp_pose: th.Tensor) -> th.Tensor:
-        """[N, 3] scaled F/T force in the hole frame; the sensor reports in the TCP orientation."""
+    def _contact_force_hole_frame(self) -> th.Tensor:
+        """[N, 3] F/T force [N] in the hole frame; the sensor reports in the TCP orientation."""
+        tcp_quat = self.get_modality_observation(Modality.TCP_POSE)[:, 3:]
         force_tcp = self.get_modality_observation(Modality.TCP_WRENCH)[:, :3]
-        force = transform_by_quat(force_tcp, tcp_pose[:, 3:])
-        return self._to_hole_frame(force) * self.force_obs_scale
+        return self._to_hole_frame(transform_by_quat(force_tcp, tcp_quat))
+
+    def _reset_force_obs(self, envs_idx: th.Tensor) -> None:
+        """Restarts the EMA from zero, the sensor is tared in free space."""
+        self.force_ema[envs_idx] = 0.0
+        self.force_obs[envs_idx] = 0.0
+
+    def _update_force_obs(self) -> None:
+        """The EMA of InsertAnything (Eq. 6), once per step."""
+        a = self.force_ema_alpha
+        self.force_ema = a * self._contact_force_hole_frame() + (1 - a) * self.force_ema
+        self.force_obs = self.force_ema.clone()
 
     def _observe_reference_offset(self, tcp_pose: th.Tensor) -> th.Tensor:
         """[N, 3] commanded minus measured TCP position."""
