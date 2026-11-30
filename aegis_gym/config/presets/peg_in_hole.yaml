@@ -3,7 +3,7 @@
 rl:
   class_name: "OnPolicyRunner" # Number of steps per environment per iteration
   num_steps_per_env: 48  # Number of policy updates
-  max_iterations: 3000
+  max_iterations: 500
   seed: 1
   use_cameras: False
   # Observations mapping: the critic also gets the privileged state, it never runs on the robot
@@ -27,8 +27,8 @@ rl:
     use_clipped_value_loss: True
     # Surrogate loss
     desired_kl: 0.01
-    entropy_coef: 0.005
-    gamma: 0.995  # ~200 steps (8 s at 25 Hz) horizon, the episode takes 10 s
+    entropy_coef: 0.0
+    gamma: 0.995
     lam: 0.95
     max_grad_norm: 1.0
     # Miscellaneous
@@ -79,6 +79,7 @@ env:
     control: "admittance"
     observe_force: True
     observe_reference: True
+    terminate_on_success: True
 
 dr:
   enabled: True

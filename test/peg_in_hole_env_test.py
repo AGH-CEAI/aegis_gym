@@ -522,11 +522,13 @@ def test_admittance_moves_the_reference_by_the_action():
 
 def test_oracle_inserts_the_peg_with_the_admittance():
     env = _env(env_dict={"control": "admittance"})
+    successes = th.zeros(NUM_ENVS, dtype=th.bool)
     for _ in range(env.max_episode_length):
         _, _, _, extras = env.step(env.scripted_action())
-        if extras["success"].all():
+        successes |= extras["success"]
+        if successes.all():
             break
-    assert extras["success"].all()
+    assert successes.all()
 
 
 def test_unknown_control_is_rejected():
@@ -617,7 +619,7 @@ def test_actions_keep_the_tips_in_the_workspace():
 
 
 def test_oracle_policy_inserts_the_peg_and_stays_seated():
-    env = _env()
+    env = _env(env_dict={"terminate_on_success": False})
     for _ in range(env.max_episode_length):
         _, _, dones, extras = env.step(env.scripted_action())
         assert not dones.any()
@@ -631,18 +633,39 @@ def test_oracle_policy_inserts_the_peg_and_stays_seated():
     assert (reward > stages).all()
 
 
-def test_success_ends_the_episode_when_configured():
-    env = _env(env_dict={"terminate_on_success": True})
+def test_success_ends_the_episode_with_the_bonus():
+    env = _env()
+    bonus = env.reward_scales["success_bonus"] / env.policy_dt
     successes = th.zeros(NUM_ENVS, dtype=th.bool)
     for _ in range(env.max_episode_length):
-        _, _, dones, extras = env.step(env.scripted_action())
-        successes |= extras["success"] & dones
+        _, reward, dones, extras = env.step(env.scripted_action())
+        ended = extras["success"] & dones
+        assert (reward[ended] > bonus).all()
+        successes |= ended
         if successes.all():
             break
 
     assert successes.all()
+    assert not extras["time_outs"].any()
     episode = env.extras["episode"]
     assert episode["success_rate"].tolist() == [1.0] * len(episode["success_rate"])
+
+
+def test_success_bonus_is_paid_once_without_termination():
+    env = _env(env_dict={"terminate_on_success": False})
+    bonus = env.reward_scales["success_bonus"] / env.policy_dt
+    paid = th.zeros(NUM_ENVS)
+    for _ in range(env.max_episode_length):
+        _, reward, _, extras = env.step(env.scripted_action())
+        paid += (reward > bonus).float()
+        if extras["success"].all():
+            break
+    for _ in range(10):
+        _, reward, _, extras = env.step(env.scripted_action())
+        assert extras["success"].all()
+        paid += (reward > bonus).float()
+
+    assert paid.tolist() == [1.0] * NUM_ENVS
 
 
 def test_force_limit_ends_the_episode_with_the_penalty():
