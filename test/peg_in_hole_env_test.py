@@ -66,6 +66,7 @@ class _Object:
         self.properties, self.scene = properties, scene
         self.pose = th.tensor(properties.pose).repeat(scene.num_envs, 1)
         self.attached = False
+        self.frictions = []
 
     def get_pose(self) -> th.Tensor:
         if self.attached:  # welded, follows the TCP in the nominal grasp
@@ -74,6 +75,9 @@ class _Object:
 
     def set_pose(self, pose: th.Tensor, envs_idx) -> None:
         self.pose[envs_idx] = pose
+
+    def set_friction(self, friction, envs_idx) -> None:
+        self.frictions.append((friction, envs_idx))
 
 
 class _Scene(BaseScene):
@@ -412,6 +416,72 @@ def test_force_randomization_drops_out_and_scales():
         seen.update(round(v, 4) for v in env.force_obs[:, 2].tolist())
 
     assert seen == {0.0, -20.0}
+
+
+def _peg_and_board(env: PegInHoleEnv) -> tuple:
+    return env.peg, env.board
+
+
+def test_nominal_resets_restore_the_material_friction():
+    env = _env()
+    for obj in _peg_and_board(env):
+        assert obj.frictions
+        assert all(f is None for f, _ in obj.frictions)
+
+
+def test_dr_draws_one_friction_of_the_contact_per_episode():
+    env = _env(dr=True)
+    peg, board = _peg_and_board(env)
+    friction, envs_idx = peg.frictions[-1]
+
+    assert th.equal(friction, board.frictions[-1][0])
+    assert len(friction) == len(envs_idx) == NUM_ENVS
+    low, high = env.friction_range
+    assert ((friction >= low) & (friction <= high)).all()
+
+
+def test_friction_randomization_can_be_disabled():
+    env = _env(dr=True, env_dict={"friction_randomization": {"enabled": False}})
+    assert not env.peg.frictions and not env.board.frictions
+
+
+def test_observation_noise_only_with_the_dr():
+    env = _env()
+    clean = env.get_observations()["policy"]
+    env._update_obs_noise()
+    assert th.equal(env.get_observations()["policy"], clean)
+    assert (env.yaw_obs_bias == 0).all()
+
+    noisy = _env(dr=True)
+    assert noisy.obs_noise_active.all()
+    noisy.reset_seeded(th.arange(NUM_ENVS), [1, 2, 3, 4])
+    assert not noisy.obs_noise_active.any()
+
+
+def test_observation_noise_is_redrawn_per_step_the_yaw_bias_per_episode():
+    env = _env(
+        dr=True,
+        env_dict={
+            "obs_noise": {
+                "tip_pos": 0.001,
+                "yaw_bias": 0.05,
+                "yaw": 0.01,
+                "lin_vel": 0.01,
+                "ang_vel": 0.01,
+            }
+        },
+    )
+    bias = env.yaw_obs_bias.clone()
+    assert (bias != 0).all()
+
+    env._update_obs_noise()
+    first = env.tip_obs_noise.clone()
+    obs = env.get_observations()["policy"]
+    assert th.equal(env.get_observations()["policy"], obs)
+    env._update_obs_noise()
+
+    assert not th.equal(env.tip_obs_noise, first)
+    assert th.equal(env.yaw_obs_bias, bias)
 
 
 def test_observation_groups():

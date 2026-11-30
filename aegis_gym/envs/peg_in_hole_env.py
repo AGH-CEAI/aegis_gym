@@ -173,6 +173,16 @@ class PegInHoleEnv(BaseEnv):
         self.force_dropout = force_rand["dropout"]
         self.force_gain_range = list(force_rand["scale"])
         self.force_noise = force_rand["noise"]
+        obs_noise = env_dict["obs_noise"]
+        self.obs_noise_enabled = obs_noise["enabled"]
+        self.obs_noise_tip = obs_noise["tip_pos"]
+        self.obs_noise_yaw_bias = obs_noise["yaw_bias"]
+        self.obs_noise_yaw = obs_noise["yaw"]
+        self.obs_noise_lin_vel = obs_noise["lin_vel"]
+        self.obs_noise_ang_vel = obs_noise["ang_vel"]
+        friction_rand = env_dict["friction_randomization"]
+        self.friction_rand_enabled = friction_rand["enabled"]
+        self.friction_range = list(friction_rand["range"])
         self.observe_reference = (
             self.control == "admittance" and env_dict["observe_reference"]
         )
@@ -247,6 +257,15 @@ class PegInHoleEnv(BaseEnv):
                 "scale": [0.0, 2.0],
                 "noise": 0.1,
             },
+            "obs_noise": {
+                "enabled": True,
+                "tip_pos": 0.0005,
+                "yaw_bias": 0.01,
+                "yaw": 0.005,
+                "lin_vel": 0.01,
+                "ang_vel": 0.01,
+            },
+            "friction_randomization": {"enabled": True, "range": [0.3, 0.6]},
             # weight of the new action in its exponential moving average, 1.0 disables it
             "ema_factor": 0.2,
             # P gain [1/s] of holding the roll and pitch of the TCP
@@ -425,6 +444,12 @@ class PegInHoleEnv(BaseEnv):
         self.force_obs = zeros(3)
         self.force_gain = th.ones(n, device=dev)
         self.force_rand_active = th.zeros(n, dtype=th.bool, device=dev)
+        self.obs_noise_active = th.zeros(n, dtype=th.bool, device=dev)
+        self.yaw_obs_bias = zeros()
+        self.tip_obs_noise = zeros(3)
+        self.yaw_obs_noise = zeros()
+        self.lin_vel_obs_noise = zeros(3)
+        self.ang_vel_obs_noise = zeros()
 
         self.success_buf = th.zeros(n, dtype=th.bool, device=dev)
         self.engaged_buf = th.zeros_like(self.success_buf)
@@ -487,6 +512,9 @@ class PegInHoleEnv(BaseEnv):
         if randomize_domain and self.hole_noise_enabled:
             self._randomize_hole_obs_offset(envs_idx)
         self._reset_force_obs(envs_idx, randomize=randomize_domain)
+        self._reset_obs_noise(envs_idx, randomize=randomize_domain)
+        if self.friction_rand_enabled:
+            self._randomize_friction(envs_idx, randomize=randomize_domain)
 
         # fill extras
         self.extras["episode"] = {
@@ -595,6 +623,7 @@ class PegInHoleEnv(BaseEnv):
         self._update_tcp_velocity()
         self._update_insertion_state(peg_pose=self.peg.get_pose())
         self._update_force_obs()
+        self._update_obs_noise()
         self.success_buf = self._in_stage("seated")
         self.engaged_buf |= self._in_stage("engaged")
         self.force_limit_buf = self.force_norm > self.force_limit
@@ -785,14 +814,18 @@ class PegInHoleEnv(BaseEnv):
             dim=-1,
         )
         yaw_est = wrap_symmetric(
-            quat_to_yaw(peg_pose[:, 3:]) - self.hole_yaw - self.hole_obs_offset[:, 2],
+            quat_to_yaw(peg_pose[:, 3:])
+            - self.hole_yaw
+            - self.hole_obs_offset[:, 2]
+            + self.yaw_obs_bias
+            + self.yaw_obs_noise,
             self.yaw_symmetry,
         )
         obs_components = [
-            tip_est,  # insertion point w.r.t. the estimated hole opening
+            tip_est + self.tip_obs_noise,
             self._yaw_features(yaw_est),  # yaw error w.r.t. the estimated hole
-            self.tcp_lin_vel,
-            self.tcp_yaw_rate[:, None],
+            self.tcp_lin_vel + self.lin_vel_obs_noise,
+            (self.tcp_yaw_rate + self.ang_vel_obs_noise)[:, None],
         ]
         if self.observe_force:
             obs_components.append(self.force_obs * self.force_obs_scale)
@@ -826,6 +859,41 @@ class PegInHoleEnv(BaseEnv):
             if active
             else 1.0
         )
+
+    def _reset_obs_noise(self, envs_idx: th.Tensor, randomize: bool) -> None:
+        active = randomize and self.obs_noise_enabled
+        self.obs_noise_active[envs_idx] = active
+        self.yaw_obs_bias[envs_idx] = (
+            th.randn(len(envs_idx), device=self.device) * self.obs_noise_yaw_bias
+            if active
+            else 0.0
+        )
+        self.tip_obs_noise[envs_idx] = 0.0
+        self.yaw_obs_noise[envs_idx] = 0.0
+        self.lin_vel_obs_noise[envs_idx] = 0.0
+        self.ang_vel_obs_noise[envs_idx] = 0.0
+
+    def _update_obs_noise(self) -> None:
+        on = self.obs_noise_active.float()
+        n, dev = self.num_envs, self.device
+        self.tip_obs_noise = (
+            on[:, None] * th.randn(n, 3, device=dev) * self.obs_noise_tip
+        )
+        self.yaw_obs_noise = on * th.randn(n, device=dev) * self.obs_noise_yaw
+        self.lin_vel_obs_noise = (
+            on[:, None] * th.randn(n, 3, device=dev) * self.obs_noise_lin_vel
+        )
+        self.ang_vel_obs_noise = on * th.randn(n, device=dev) * self.obs_noise_ang_vel
+
+    def _randomize_friction(self, envs_idx: th.Tensor, randomize: bool) -> None:
+        if not randomize:
+            self.peg.set_friction(None, envs_idx=envs_idx)
+            self.board.set_friction(None, envs_idx=envs_idx)
+            return
+        low, high = self.friction_range
+        friction = low + (high - low) * th.rand(len(envs_idx), device=self.device)
+        self.peg.set_friction(friction, envs_idx=envs_idx)
+        self.board.set_friction(friction, envs_idx=envs_idx)
 
     def _update_force_obs(self) -> None:
         a = self.force_ema_alpha
