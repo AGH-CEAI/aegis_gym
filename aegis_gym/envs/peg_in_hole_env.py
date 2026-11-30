@@ -168,6 +168,11 @@ class PegInHoleEnv(BaseEnv):
         self.observe_force = env_dict["observe_force"]
         self.force_obs_scale = env_dict["force_obs_scale"]
         self.force_ema_alpha = env_dict["force_ema_alpha"]
+        force_rand = env_dict["force_randomization"]
+        self.force_rand_enabled = force_rand["enabled"]
+        self.force_dropout = force_rand["dropout"]
+        self.force_gain_range = list(force_rand["scale"])
+        self.force_noise = force_rand["noise"]
         self.observe_reference = (
             self.control == "admittance" and env_dict["observe_reference"]
         )
@@ -247,6 +252,14 @@ class PegInHoleEnv(BaseEnv):
             "observe_reference": True,
             # InsertAnything (Eq. 6): EMA of the observed force, 1.0 disables it
             "force_ema_alpha": 0.25,
+            # InsertAnything (Table S2), with the DR only: m * s * (EMA + noise), m dropped out per
+            # step, s drawn per episode, noise [N] per axis
+            "force_randomization": {
+                "enabled": True,
+                "dropout": 0.3,
+                "scale": [0.0, 2.0],
+                "noise": 0.1,
+            },
             # weight of the new action in its exponential moving average, 1.0 disables it
             "ema_factor": 0.2,
             # P gain [1/s] of holding the roll and pitch of the TCP
@@ -432,6 +445,8 @@ class PegInHoleEnv(BaseEnv):
         # the actor's force [N] in the hole frame: its EMA and the observed value
         self.force_ema = zeros(3)
         self.force_obs = zeros(3)
+        self.force_gain = th.ones(n, device=dev)
+        self.force_rand_active = th.zeros(n, dtype=th.bool, device=dev)
 
         self.success_buf = th.zeros(n, dtype=th.bool, device=dev)
         self.engaged_buf = th.zeros_like(self.success_buf)
@@ -493,7 +508,7 @@ class PegInHoleEnv(BaseEnv):
         self.hole_obs_offset[envs_idx] = 0.0
         if randomize_domain and self.hole_noise_enabled:
             self._randomize_hole_obs_offset(envs_idx)
-        self._reset_force_obs(envs_idx)
+        self._reset_force_obs(envs_idx, randomize=randomize_domain)
 
         # fill extras
         self.extras["episode"] = {
@@ -828,16 +843,29 @@ class PegInHoleEnv(BaseEnv):
         force_tcp = self.get_modality_observation(Modality.TCP_WRENCH)[:, :3]
         return self._to_hole_frame(transform_by_quat(force_tcp, tcp_quat))
 
-    def _reset_force_obs(self, envs_idx: th.Tensor) -> None:
-        """Restarts the EMA from zero, the sensor is tared in free space."""
+    def _reset_force_obs(self, envs_idx: th.Tensor, randomize: bool) -> None:
+        """Restarts the EMA from zero (the sensor is tared in free space) and draws the gain."""
         self.force_ema[envs_idx] = 0.0
         self.force_obs[envs_idx] = 0.0
+        active = randomize and self.force_rand_enabled
+        self.force_rand_active[envs_idx] = active
+        low, high = self.force_gain_range
+        self.force_gain[envs_idx] = (
+            low + (high - low) * th.rand(len(envs_idx), device=self.device)
+            if active
+            else 1.0
+        )
 
     def _update_force_obs(self) -> None:
-        """The EMA of InsertAnything (Eq. 6), once per step."""
+        """Once per step, so the repeated `get_observations()` see the same draw."""
         a = self.force_ema_alpha
         self.force_ema = a * self._contact_force_hole_frame() + (1 - a) * self.force_ema
-        self.force_obs = self.force_ema.clone()
+        noise = th.randn_like(self.force_ema) * self.force_noise
+        keep = th.rand(self.num_envs, device=self.device) >= self.force_dropout
+        randomized = (keep * self.force_gain)[:, None] * (self.force_ema + noise)
+        self.force_obs = th.where(
+            self.force_rand_active[:, None], randomized, self.force_ema
+        )
 
     def _observe_reference_offset(self, tcp_pose: th.Tensor) -> th.Tensor:
         """[N, 3] commanded minus measured TCP position."""

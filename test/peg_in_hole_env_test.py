@@ -388,6 +388,39 @@ def test_the_reset_restarts_the_force_ema():
     assert env.force_ema[0, 2].item() < 0.0
 
 
+def test_force_randomization_only_with_the_dr():
+    nominal = _env()
+    assert not nominal.force_rand_active.any()
+    assert (nominal.force_gain == 1.0).all()
+
+    env = _env(dr=True)
+    assert env.force_rand_active.all()
+    low, high = env.force_gain_range
+    assert ((env.force_gain >= low) & (env.force_gain <= high)).all()
+    # the seeded reset (the policy preview) is nominal
+    env.reset_seeded(th.arange(NUM_ENVS), [1, 2, 3, 4])
+    assert not env.force_rand_active.any()
+
+
+def test_force_randomization_drops_out_and_scales():
+    env = _env(
+        dr=True,
+        env_dict={
+            "force_ema_alpha": 1.0,
+            "force_randomization": {"dropout": 0.5, "scale": [2.0, 2.0], "noise": 0.0},
+        },
+    )
+    _press(env, 10.0)
+    th.manual_seed(0)
+    seen = set()
+    for _ in range(50):
+        env._update_force_obs()
+        seen.update(round(v, 4) for v in env.force_obs[:, 2].tolist())
+
+    # either dropped out or the gain 2 times the force
+    assert seen == {0.0, -20.0}
+
+
 def test_observation_groups():
     env = _env()
     obs = env.get_observations()
