@@ -28,7 +28,7 @@ Featuring real-time control of the physical robot via a <a href="https://github.
 
 |                                                                                                 |                                                                                               |                 |
 | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | --------------- |
-| [**Reacher**](./aegis_gym/envs/reacher_env.py)                                                  | [**T-Pusher**](./aegis_gym/envs/push_t_env.py)                                                | **Peg-in-Hole** |
+| [**Reacher**](./aegis_gym/envs/reacher_env.py)                                                  | [**T-Pusher**](./aegis_gym/envs/push_t_env.py)                                                | [**Peg-in-Hole**](./aegis_gym/envs/peg_in_hole_env.py) |
 | <a href="./aegis_gym/envs/reacher_env.py"><img src="./docs/aegis_reacher.png" height="128"></a> | <a href="./aegis_gym/envs/push_t_env.py"><img src="./docs/aegis_push_t.png" height="128"></a> | W.I.P.          |
 
 
@@ -58,7 +58,7 @@ uv build && pip3 uninstall aegis_gym -y && pip3 install "./dist/aegis_gym-0.0.1-
 # Add flag `--control=ros` for real robot control (needs the ROS stack in other container)
 python3 train.py -a=rl --num-envs=5 --max-iterations=10 -e REACHER_TRAIN
 python3 train.py -a=bc --num-envs=2 --max-iterations=50 --load-rl-task=<CLEARML_TASK_ID> -e REACHER_TRAIN
-# Select the environment by its short name with `--env` (e.g. `reacher`, `push_t`)
+# Select the environment by its short name with `--env` (e.g. `reacher`, `push_t`, `peg_in_hole`)
 python3 train.py -a=rl --env=push_t --num-envs=5 --max-iterations=10 -e PUSH_T_TRAIN
 ```
 
