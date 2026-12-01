@@ -3,7 +3,7 @@
 rl:
   class_name: "OnPolicyRunner" # Number of steps per environment per iteration
   num_steps_per_env: 48  # Number of policy updates
-  max_iterations: 500
+  max_iterations: 1000
   seed: 1
   use_cameras: False
   # Observations mapping: the critic also gets the privileged state, it never runs on the robot
@@ -73,9 +73,7 @@ env:
   action_max_linear_speed: 0.02  # m/s
   action_max_angular_speed: 0.25  # rad/s
   env_specific_dict:
-    # board of `assets/peg_in_hole/` holds whole tolerance family (2.0 / 1.5 / 1.0 / 0.5 mm
-    # per side); training draws the 1.5 mm slot, add others to widen it
-    active_slots: [1]
+    active_slots: [2, 3]
     control: "admittance"
     observe_force: True
     observe_reference: True
