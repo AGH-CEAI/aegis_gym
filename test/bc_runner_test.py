@@ -188,6 +188,7 @@ def test_buffer_memory_estimate_matches_the_allocation():
             buffer._episode_starts,
             buffer._executed_actions,
             buffer._rewards,
+            buffer._contacts,
         )
     )
 

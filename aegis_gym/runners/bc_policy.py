@@ -345,6 +345,17 @@ class Policy(nn.Module):
                 f"{self.latent_pose_frame} frame"
             )
 
+        self.contact_head: nn.Sequential | None = None
+        if self._cfg.contact_loss_weight > 0:
+            self.contact_head = self._build_mlp(
+                input_dim=action_input_dim,
+                hidden_dims=self._cfg.contact_hidden_dims,
+                output_dim=1,
+            )
+            logger.info(
+                f"Tee contact head, loss weight {self._cfg.contact_loss_weight}"
+            )
+
         self.dynamics: nn.Module | None = None
         cfg_dyn = self._cfg.multimodal.dynamics
         if cfg_dyn.enabled:
@@ -417,6 +428,13 @@ class Policy(nn.Module):
         if self.latent_pose_head is None:
             return None
         return self.latent_pose_head(latent)
+
+    def predict_contact(self, latent: th.Tensor) -> th.Tensor | None:
+        """[...] the logits of the robot touching the tee from the action head's input, None without
+        the head."""
+        if self.contact_head is None:
+            return None
+        return self.contact_head(latent).squeeze(-1)
 
     @property
     def has_prior_expert(self) -> bool:
@@ -1069,6 +1087,8 @@ class ExperienceBuffer:
             max_size, num_envs, action_dim, dtype=dtype, device=device
         )
         self._rewards = th.zeros(max_size, num_envs, dtype=dtype, device=device)
+        # the robot touching the tee at each step (a label of the contact head)
+        self._contacts = th.zeros(max_size, num_envs, dtype=dtype, device=device)
 
     def add(
         self,
@@ -1078,10 +1098,12 @@ class ExperienceBuffer:
         actions: th.Tensor,
         episode_starts: th.Tensor | None = None,
         goal_poses: th.Tensor | None = None,
+        contacts: th.Tensor | None = None,
     ) -> None:
         """
         Add experience to buffer; `episode_starts` [num_envs] marks the first steps of episodes,
-        `goal_poses` [num_envs, 3] the goals' x, y, yaw (zeros without).
+        `goal_poses` [num_envs, 3] the goals' x, y, yaw (zeros without), `contacts` [num_envs] the
+        robot touching the tee (zeros without).
         """
         self._ptr = (self._ptr + 1) % self._max_size
         self._rgb_obs[self._ptr] = self._encode_images(rgb_obs)
@@ -1096,6 +1118,7 @@ class ExperienceBuffer:
             self._episode_starts[self._ptr] = False
         else:
             self._episode_starts[self._ptr] = episode_starts
+        self._contacts[self._ptr] = 0.0 if contacts is None else contacts
         self._executed_actions[self._ptr] = 0.0
         self._rewards[self._ptr] = 0.0
         self._size = min(self._size + 1, self._max_size)
@@ -1132,6 +1155,7 @@ class ExperienceBuffer:
                         0, 1
                     ),
                     "rewards": self._rewards[batch_indices].flatten(0, 1),
+                    "contacts": self._contacts[batch_indices].flatten(0, 1),
                 }
 
     def get_sequence_batches(
@@ -1181,6 +1205,7 @@ class ExperienceBuffer:
                     "episode_starts": self._episode_starts[time_idx, env_idx],
                     "executed_actions": self._executed_actions[time_idx, env_idx],
                     "rewards": self._rewards[time_idx, env_idx],
+                    "contacts": self._contacts[time_idx, env_idx],
                     "burn_in": burn_in,
                 }
 
@@ -1209,8 +1234,8 @@ class ExperienceBuffer:
         image_bytes = (
             math.prod(img_shape) * th.empty(0, dtype=image_dtype).element_size()
         )
-        # the state, object pose, goal x / y / yaw, label, executed action, reward
-        other_bytes = (state_dim + 7 + 3 + 2 * action_dim + 1) * th.empty(
+        # the state, object pose, goal x / y / yaw, label, executed action, reward, contact
+        other_bytes = (state_dim + 7 + 3 + 2 * action_dim + 2) * th.empty(
             0, dtype=dtype
         ).element_size()
         episode_start_bytes = 1
@@ -1226,6 +1251,7 @@ class ExperienceBuffer:
         self._episode_starts.zero_()
         self._executed_actions.zero_()
         self._rewards.zero_()
+        self._contacts.zero_()
         self._ptr = 0
         self._size = 0
 

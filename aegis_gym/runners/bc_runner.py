@@ -192,6 +192,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
             "robot_pose": zeros(self._buffer.state_dim),
             "executed_actions": zeros(self._buffer.action_dim),
             "rewards": zeros(),
+            "contacts": zeros(),
         }
         # the dummy batch must not move the BatchNorm statistics
         state = copy.deepcopy(self._policy.state_dict())
@@ -222,6 +223,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
             pred_latent_pose = self._policy.predict_latent_pose(latent)
             if pred_latent_pose is not None:
                 loss = loss + pred_latent_pose.sum()
+            pred_contact = self._policy.predict_contact(latent)
+            if pred_contact is not None:
+                loss = loss + pred_contact.sum()
             for pred_pose in self._policy.predict_pose(batch["rgb_obs"]):
                 loss = loss + pred_pose.sum()
             loss = loss + self._compute_recon_loss(batch)[0]
@@ -306,6 +310,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
             total_latent_pose_loss = th.tensor(0.0, device=self.device)
             total_latent_pose_pos_err = 0.0
             total_latent_pose_yaw_err = 0.0
+            total_contact_loss = th.tensor(0.0, device=self.device)
+            contact_sums = dict.fromkeys(
+                ("contact_accuracy", "contact_recall", "contact_rate"), 0.0
+            )
             total_expert_kl = th.tensor(0.0, device=self.device)
             total_expert_kl_loss = th.tensor(0.0, device=self.device)
             world_model_sums: dict[str, float] = {}
@@ -339,6 +347,18 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     )
                     total_latent_pose_pos_err += pos_err.mean().item()
                     total_latent_pose_yaw_err += yaw_err.mean().item()
+
+                contact_loss = th.tensor(0.0, device=self.device)
+                pred_contact = self._policy.predict_contact(latent)
+                if pred_contact is not None:
+                    contacts = batch["contacts"]
+                    contact_loss = self.cfg_train.policy.contact_loss_weight * (
+                        F.binary_cross_entropy_with_logits(pred_contact, contacts)
+                    )
+                    for name, value in _contact_stats(
+                        pred_contact.detach(), contacts
+                    ).items():
+                        contact_sums[name] += value
 
                 # Compute action prediction loss
                 action_loss = F.mse_loss(pred_action, batch["actions"])
@@ -388,6 +408,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     + pose_loss
                     + recon_loss
                     + latent_pose_loss
+                    + contact_loss
                     + expert_kl_loss
                     + world_model_loss
                 )
@@ -404,6 +425,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 total_pose_loss += pose_loss
                 total_recon_loss += recon_loss
                 total_latent_pose_loss += latent_pose_loss.detach()
+                total_contact_loss += contact_loss.detach()
                 total_expert_kl_loss += expert_kl_loss.detach()
                 num_batches += 1
 
@@ -428,6 +450,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     total_latent_pose_yaw_err / num_batches
                 )
 
+            if self._policy.contact_head is not None:
+                for name, value in contact_sums.items():
+                    bc_stats[name] = value / num_batches
+
             for name, value in world_model_sums.items():
                 bc_stats[f"world_model_{name}"] = value / num_batches
 
@@ -443,6 +469,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     avg_pose_loss=total_pose_loss / num_batches,
                     avg_recon_loss=total_recon_loss / num_batches,
                     avg_latent_pose_loss=total_latent_pose_loss / num_batches,
+                    avg_contact_loss=total_contact_loss / num_batches,
                     avg_expert_kl_loss=total_expert_kl_loss / num_batches,
                     current_lr=self._optimizer.param_groups[0]["lr"],
                     fps=(self._num_steps_per_env * self.env.num_envs) / (forward_time),
@@ -661,6 +688,12 @@ class BehaviorCloningRunner(BasePolicyRunner):
                         if self._decoder_in_goal_frame
                         else None
                     ),
+                    # only the push_t sim has the tee contact; needed only by the contact head
+                    contacts=(
+                        self.env.get_state_obs(["tee_contact"])[:, 0]
+                        if getattr(self._policy, "contact_head", None) is not None
+                        else None
+                    ),
                 )
 
                 student_action = self._student_step(
@@ -814,9 +847,12 @@ class BehaviorCloningRunner(BasePolicyRunner):
         bc_stats: dict[str, float],
         avg_latent_pose_loss: th.Tensor | None = None,
         avg_expert_kl_loss: th.Tensor | None = None,
+        avg_contact_loss: th.Tensor | None = None,
     ) -> None:
         if avg_latent_pose_loss is None:
             avg_latent_pose_loss = th.zeros_like(avg_action_loss)
+        if avg_contact_loss is None:
+            avg_contact_loss = th.zeros_like(avg_action_loss)
         if avg_expert_kl_loss is None:
             avg_expert_kl_loss = th.zeros_like(avg_action_loss)
         total_loss = (
@@ -824,6 +860,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
             + avg_pose_loss
             + avg_recon_loss
             + avg_latent_pose_loss
+            + avg_contact_loss
             + avg_expert_kl_loss
         )
 
@@ -834,6 +871,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
             self.logger.writer.add_scalar(
                 "Loss/latent_pose", avg_latent_pose_loss.item(), it
             )
+        if self._policy.contact_head is not None:
+            self.logger.writer.add_scalar("Loss/contact", avg_contact_loss.item(), it)
         if self._policy.multimodal is not None and self._policy.multimodal.num_experts:
             self.logger.writer.add_scalar(
                 "Loss/expert_kl", avg_expert_kl_loss.item(), it
@@ -1026,6 +1065,18 @@ def _mean_episode_extras(ep_extras: list[dict]) -> dict[str, float]:
                 value = value.float().mean().item()
             values.setdefault(key, []).append(float(value))
     return {key: statistics.mean(v) for key, v in values.items()}
+
+
+def _contact_stats(logits: th.Tensor, contacts: th.Tensor) -> dict[str, float]:
+    """The contact head's accuracy, its recall of the contacts and the contacts' share."""
+    predicted = logits > 0.0
+    actual = contacts > 0.5
+    return {
+        "contact_accuracy": (predicted == actual).float().mean().item(),
+        "contact_recall": (predicted & actual).sum().item()
+        / max(actual.sum().item(), 1),
+        "contact_rate": actual.float().mean().item(),
+    }
 
 
 def _pose_errors(pred_poses: th.Tensor, target_poses: th.Tensor) -> tuple[float, float]:
