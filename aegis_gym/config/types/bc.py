@@ -130,6 +130,10 @@ class PolicyBCCfg(BaseCfg):
     latent_pose_hidden_dims: list[int] = field(default_factory=lambda: [128])
     # the decoder's frame: "world" (absolute) or "goal" (the tee relative to the episode's goal)
     latent_pose_frame: str = "world"
+    # a binary head predicting the robot's contact with the tee (the env's privileged `tee_contact`)
+    # from the action head's input, its BCE loss weighted by this (0: no head)
+    contact_loss_weight: float = 0.0
+    contact_hidden_dims: list[int] = field(default_factory=lambda: [128])
     multimodal: MultimodalCfg = field(default_factory=MultimodalCfg)
 
 
