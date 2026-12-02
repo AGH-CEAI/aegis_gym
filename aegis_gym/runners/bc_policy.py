@@ -358,16 +358,25 @@ class Policy(nn.Module):
                 )
             from enc_mem_dec.multimodal import MultimodalDynamics
 
+            # the images before the KL balancing don't know these arguments
+            balancing = {}
+            if cfg_dyn.kl_balance is not None or cfg_dyn.free_nats > 0.0:
+                balancing = {
+                    "kl_balance": cfg_dyn.kl_balance,
+                    "free_nats": cfg_dyn.free_nats,
+                }
             self.dynamics = MultimodalDynamics(
                 self.multimodal.encoders.names,
                 latent_dim=self._cfg.multimodal.latent_dim,
                 action_dim=action_dim,
                 hidden_dims=cfg_dyn.hidden_dims,
                 reward=cfg_dyn.reward_weight > 0,
+                **balancing,
             )
             logger.info(
                 f"Latent world model: KL weight {cfg_dyn.kl_weight}, reward weight "
-                f"{cfg_dyn.reward_weight}, detached policy {cfg_dyn.detach_policy}"
+                f"{cfg_dyn.reward_weight}, detached policy {cfg_dyn.detach_policy}, KL "
+                f"balance {cfg_dyn.kl_balance}, free nats {cfg_dyn.free_nats}"
             )
 
         self.pose_head: nn.Sequential | None = None

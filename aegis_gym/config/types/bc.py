@@ -71,6 +71,12 @@ class DynamicsCfg(BaseCfg):
     # in training, the prior expert left out per chunk with this probability (the gate must also work
     # without the memory; against the posterior collapsing onto the prior)
     prior_dropout: float = 0.5
+    # each dynamics KL balanced as in DreamerV3: this share of its gradient trains the transition
+    # towards the (stopped) posterior, the rest the posterior towards the (stopped) transition;
+    # None: the paper's plain KL (against the representation collapse: e.g. 0.8)
+    kl_balance: float | None = None
+    # each dynamics KL clipped from below at this many nats (no gradient below it); 0: none
+    free_nats: float = 0.0
 
 
 @dataclass(slots=True)
