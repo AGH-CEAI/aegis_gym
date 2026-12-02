@@ -386,6 +386,30 @@ def test_detached_policy_trains_the_encoders_only_by_the_world_model(detach):
     assert _encoder_grad(policy) > 0.0
 
 
+def test_free_nats_reach_the_world_model_and_clip_its_kl():
+    th.manual_seed(0)
+    dynamics = DYNAMICS | {"kl_balance": 0.8, "free_nats": 1e6}
+    policy = Policy(
+        cfg_policy=_policy_cfg(_multimodal("gpoe", dynamics=dynamics), IDENTITY),
+        action_dim=2,
+        state_obs_dim=9,
+        num_cameras=3,
+        image_height=16,
+        image_width=16,
+        device=CPU,
+        state_obs_dims=STATE_DIMS,
+    ).train()
+    rgb, state = th.rand(4, 3, 9, 16, 16), th.rand(4, 3, 9)
+    starts = th.zeros(4, 3, dtype=th.bool)
+
+    policy.sequence(rgb, state, starts, burn_in=0)
+    losses = policy.world_model_losses(th.rand(4, 3, 2), th.rand(4, 3), starts)
+
+    assert policy.dynamics.kl_balance == 0.8
+    # the experts' mean plus the joint KL, each clipped
+    assert losses["dynamics_kl"].item() == pytest.approx(2e6)
+
+
 def test_a_transition_into_an_episode_start_is_not_counted():
     policy = _world_model_policy(detach=False)
     rgb, state = th.rand(2, 3, 9, 16, 16), th.rand(2, 3, 9)
