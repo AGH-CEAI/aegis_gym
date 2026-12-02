@@ -254,6 +254,7 @@ class PushTEnv(BaseEnv):
             "contact_force": self._observe_contact_force,
             "tee_pose": self._observe_planar_tee_pose,
             "goal_pose": self._observe_planar_goal_pose,
+            "tee_contact": self._observe_tee_contact,
         }
 
     def _observe_reference_offset(self) -> th.Tensor:
@@ -272,6 +273,10 @@ class PushTEnv(BaseEnv):
     def _observe_planar_goal_pose(self) -> th.Tensor:
         """[N, 4] the goal in the world frame, (x, y, sin yaw, cos yaw)."""
         return planar_pose(self.goal_pose[:, :2], self.goal_yaw)
+
+    def _observe_tee_contact(self) -> th.Tensor:
+        """[N, 1] 1.0 while the robot touches the tee, else 0.0; privileged in sim (e.g. a label)."""
+        return self.manipulator.get_contacts_with(self.object).float().unsqueeze(-1)
 
     def _observe_contact_force(self) -> th.Tensor:
         """
