@@ -269,3 +269,16 @@ def test_push_t_contact_force_is_the_world_xy_force_scaled():
 
     assert state.shape == (NUM_ENVS, 2)
     assert state[0].tolist() == pytest.approx([0.0, 0.02], abs=1e-6)
+
+
+def test_push_t_tee_contact_is_a_column_of_the_robot_touching_the_tee():
+    env = _state_obs_env()
+    env.object = object()
+    touching = th.tensor([True, False, True])
+    env.manipulator.get_contacts_with = lambda obj: (
+        touching if obj is env.object else None
+    )
+
+    state = env.get_state_obs(["tee_contact"])
+
+    assert state.tolist() == [[1.0], [0.0], [1.0]]
