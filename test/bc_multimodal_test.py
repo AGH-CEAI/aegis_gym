@@ -130,8 +130,32 @@ def test_fusion_stats_share_the_joint_between_the_modalities(fusion):
             math.isclose(stats[f"weight_{n}"], 1 / len(names), rel_tol=1e-5)
             for n in names
         )
+        # equal weights in every dim: no specialisation
+        assert math.isclose(stats["dim_entropy"], 1.0, rel_tol=1e-5)
+        assert math.isclose(stats["dim_maxw"], 1 / len(names), rel_tol=1e-5)
+        assert math.isclose(
+            sum(stats[f"dimfrac_{n}"] for n in names), 1.0, rel_tol=1e-5
+        )
     else:
-        assert not any(k.startswith("weight_") for k in stats)
+        assert not any(k.startswith(("weight_", "dim")) for k in stats)
+
+
+def test_fusion_stats_see_one_expert_owning_each_dim():
+    policy = _policy("gpoe")
+    policy(*_inputs())
+    names = [camera_modality(i) for i in range(3)] + STATE_OBS
+    out = policy.last_fusion
+    latent_dim = out.log_weights.shape[-1]
+    # dims 0..L/2-1 owned by the scene camera, the rest by the first state input
+    owner = th.where(th.arange(latent_dim) < latent_dim // 2, 0, 3)
+    weights = th.nn.functional.one_hot(owner, len(names)).T.float()
+    out.log_weights = weights.clamp_min(1e-12).log().expand_as(out.log_weights).clone()
+    stats = policy.fusion_stats()
+    assert stats["dim_entropy"] < 1e-3 and math.isclose(
+        stats["dim_maxw"], 1.0, rel_tol=1e-5
+    )
+    assert math.isclose(stats[f"dimfrac_{names[0]}"], 0.5, rel_tol=1e-5)
+    assert math.isclose(stats[f"dimfrac_{names[3]}"], 0.5, rel_tol=1e-5)
 
 
 def test_concat_has_no_experts():

@@ -812,7 +812,11 @@ class Policy(nn.Module):
         """
         Of the last features, per modality: `share_<name>`, its share of the joint mean (the
         normalized weighted precision, mean over the batch and the latent dims) and with gpoe
-        `weight_<name>`, its gate weight.
+        `weight_<name>`, its gate weight. With gpoe also how the gate splits the latent dims
+        (on the batch-mean weights per dim): `dimfrac_<name>`, the fraction of the dims where
+        the modality has the largest weight; `dim_maxw`, the largest weight averaged over the
+        dims; `dim_entropy`, the entropy of the weights over the experts, normalized to [0, 1]
+        and averaged over the dims (1 = all experts equal in every dim, 0 = one expert per dim).
         """
         out = self.last_fusion
         if out is None or out.experts is None:
@@ -828,8 +832,16 @@ class Policy(nn.Module):
         shares = th.softmax(log_precision, dim=-2).flatten(0, -3).mean(dim=(0, -1))
         stats = {f"share_{n}": v.item() for n, v in zip(names, shares)}
         if out.weights is not None:
-            weights = out.weights.detach().flatten(0, -3).mean(dim=(0, -1))
+            per_dim = out.weights.detach().flatten(0, -3).mean(dim=0)
+            weights = per_dim.mean(dim=-1)
             stats |= {f"weight_{n}": v.item() for n, v in zip(names, weights)}
+            num_experts = per_dim.shape[0]
+            dominant = th.bincount(per_dim.argmax(dim=0), minlength=num_experts)
+            fractions = dominant.float() / per_dim.shape[1]
+            stats |= {f"dimfrac_{n}": v.item() for n, v in zip(names, fractions)}
+            stats["dim_maxw"] = per_dim.max(dim=0).values.mean().item()
+            entropy = -(per_dim * per_dim.clamp_min(1e-12).log()).sum(dim=0)
+            stats["dim_entropy"] = (entropy / math.log(num_experts)).mean().item()
         return stats
 
     def _chunk_features(self, rgb_obs: th.Tensor, state_obs: th.Tensor) -> th.Tensor:
