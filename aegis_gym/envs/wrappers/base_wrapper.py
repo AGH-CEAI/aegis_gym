@@ -73,6 +73,10 @@ class BaseEnvWrapper(BaseEnv):
     def _build_agent_observations(self, obs: TensorDict) -> th.Tensor:
         return self._env._build_agent_observations(obs)
 
+    def _format_rslrl_observations(self, agent_obs: th.Tensor) -> TensorDict:
+        # delegate: environments may add observation groups (e.g. a privileged "critic" group)
+        return self._env._format_rslrl_observations(agent_obs)
+
     def reset(self) -> ResetReturn:
         return self._env.reset()
 
