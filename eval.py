@@ -219,6 +219,7 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         # per task: the evaluations of several tasks in one experiment don't overwrite each other
         out_dir=Path(cfg.logger_cfg.local_log_dir) / "policy_eval" / target.id,
         condition=condition,
+        tag=args.eval_tag or "",
     )
     if evaluator is None:
         raise RuntimeError("The policy evaluation isn't available for this setup.")

@@ -56,10 +56,12 @@ class PolicyEvaluator:
         domain_randomization_seed: int | None = None,
         report_task: Task | None = None,
         condition: str = "",
+        tag: str = "",
     ):
         """
         `condition`: an image condition set up by the caller in the `env`'s wrappers (e.g. a camera
         blacked out by the `VisionAugEnvWrapper`), appended to the titles (`_<condition>`).
+        `tag`: appended to the titles after it (`_<tag>`); only the names change.
         """
         self._env = env
         self._base = innermost_env(env)
@@ -68,6 +70,7 @@ class PolicyEvaluator:
         self._dr_seed = domain_randomization_seed
         self._report_task = report_task
         self._condition = condition
+        self._tag = tag
         self._logger = get_logger("PolicyEval")
         if not self._seeds:
             raise ValueError("The policy evaluation needs at least one seed.")
@@ -84,7 +87,8 @@ class PolicyEvaluator:
     def title_suffix(self) -> str:
         """`_dr<seed>` with the domain randomization, so its results aren't mixed with nominal."""
         dr = f"_dr{self._dr_seed}" if self.randomizes_domain else ""
-        return dr + (f"_{self._condition}" if self._condition else "")
+        condition = f"_{self._condition}" if self._condition else ""
+        return dr + condition + (f"_{self._tag}" if self._tag else "")
 
     @property
     def augments_images(self) -> bool:

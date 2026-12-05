@@ -121,6 +121,7 @@ def create_policy_evaluator(
     report_task: Task | None = None,
     out_dir: Path | None = None,
     condition: str = "",
+    tag: str = "",
 ) -> PolicyEvaluator | None:
     """
     The evaluator of the student during the training (`final=False`) or of the trained models on
@@ -156,6 +157,7 @@ def create_policy_evaluator(
         domain_randomization_seed=domain_randomization_seed,
         report_task=report_task,
         condition=condition,
+        tag=tag,
     )
 
 

@@ -276,6 +276,20 @@ def test_an_image_condition_is_in_the_titles_and_reads_the_images_through_the_wr
     assert blackout.augments_images and not nominal.augments_images
 
 
+def test_a_tag_only_renames_the_titles(tmp_path):
+    tagged = PolicyEvaluator(env=_SeededEnv(), seeds=SEEDS, out_dir=tmp_path, tag="c1")
+    both = PolicyEvaluator(
+        env=_SeededEnv(),
+        seeds=SEEDS,
+        out_dir=tmp_path,
+        condition="blackout_cam_scene",
+        tag="c1",
+    )
+
+    assert tagged.title_suffix == "_c1" and not tagged.augments_images
+    assert both.title_suffix == "_blackout_cam_scene_c1"
+
+
 def test_the_gate_statistics_are_the_mean_over_the_steps(tmp_path):
     weights = iter([0.2, 0.4] * 100)
 

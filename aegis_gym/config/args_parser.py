@@ -66,6 +66,7 @@ class LaunchArgs:
     eval_dr_seed: int | None = None
     eval_camera_blackout: str | None = None
     eval_blackout_fill: str | None = None
+    eval_tag: str | None = None
 
     def get_raw_args(self) -> Any:
         return self._args_raw
@@ -311,6 +312,15 @@ def parse_arguments(
         default=None,
         help="With `--eval-camera-blackout`: black, color (a solid colour per episode; default) or noise.",
     )
+    p.add_argument(
+        "--eval-tag",
+        default=None,
+        help=(
+            "With `--evaluate-checkpoints`: appended to the reported titles (`..._<tag>`), so a "
+            "re-evaluation doesn't overwrite the series of the same condition (e.g. the training's "
+            "own nominal `policy_eval_final_last`). Only the names change."
+        ),
+    )
 
     if extra_argparser is not None:
         extra_argparser(p)
@@ -368,4 +378,5 @@ def parse_arguments(
         eval_dr_seed=args.eval_dr_seed,
         eval_camera_blackout=args.eval_camera_blackout,
         eval_blackout_fill=args.eval_blackout_fill,
+        eval_tag=args.eval_tag,
     )
