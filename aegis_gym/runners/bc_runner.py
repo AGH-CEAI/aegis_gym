@@ -220,9 +220,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     batch["rgb_obs"], batch["robot_pose"]
                 )
             loss = actions.sum()
-            pred_latent_pose = self._policy.predict_latent_pose(latent)
-            if pred_latent_pose is not None:
-                loss = loss + pred_latent_pose.sum()
+            dist = self._policy.predict_latent_pose_dist(latent)
+            if dist is not None:
+                loss = loss + sum(x.sum() for x in dist if x is not None)
             pred_contact = self._policy.predict_contact(latent)
             if pred_contact is not None:
                 loss = loss + pred_contact.sum()
@@ -310,6 +310,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
             total_latent_pose_loss = th.tensor(0.0, device=self.device)
             total_latent_pose_pos_err = 0.0
             total_latent_pose_yaw_err = 0.0
+            total_latent_pose_std = 0.0
             total_contact_loss = th.tensor(0.0, device=self.device)
             contact_sums = dict.fromkeys(
                 ("contact_accuracy", "contact_recall", "contact_rate"), 0.0
@@ -333,14 +334,23 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     )
                 pred_poses = self._policy.predict_pose(batch["rgb_obs"])
                 latent_pose_loss = th.tensor(0.0, device=self.device)
-                pred_latent_pose = self._policy.predict_latent_pose(latent)
+                dist = self._policy.predict_latent_pose_dist(latent)
+                pred_latent_pose = None if dist is None else dist[0]
                 if pred_latent_pose is not None:
                     goals = batch["goal_poses"] if self._decoder_in_goal_frame else None
-                    latent_pose_loss = self.cfg_train.policy.latent_pose_loss_weight * (
-                        F.mse_loss(
-                            pred_latent_pose,
-                            latent_pose_target(batch["object_poses"], goals),
+                    target = latent_pose_target(batch["object_poses"], goals)
+                    log_var = dist[1]
+                    if log_var is None:
+                        decoder_loss = F.mse_loss(pred_latent_pose, target)
+                    else:
+                        decoder_loss = F.gaussian_nll_loss(
+                            pred_latent_pose, target, log_var.exp(), full=False
                         )
+                        total_latent_pose_std += (
+                            log_var.detach().mul(0.5).exp().mean().item()
+                        )
+                    latent_pose_loss = (
+                        self.cfg_train.policy.latent_pose_loss_weight * decoder_loss
                     )
                     pos_err, yaw_err = latent_pose_errors(
                         pred_latent_pose.detach(), batch["object_poses"], goals
@@ -449,6 +459,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 bc_stats["latent_pose_yaw_err_deg"] = math.degrees(
                     total_latent_pose_yaw_err / num_batches
                 )
+                if self._policy.latent_pose_variational:
+                    bc_stats["latent_pose_std"] = total_latent_pose_std / num_batches
 
             if self._policy.contact_head is not None:
                 for name, value in contact_sums.items():

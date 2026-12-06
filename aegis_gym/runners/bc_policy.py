@@ -83,6 +83,8 @@ def latent_pose_errors(
 MemoryState = tuple[th.Tensor, ...]
 """The student's memory state: batch-first tensors (see `enc_mem_dec.memory.MemoryState`)."""
 
+# the variational latent pose decoder's log variance range (as the multimodal experts')
+LOG_VAR_MIN, LOG_VAR_MAX = -8.0, 4.0
 DYNAMICS_EXPERT = "dynamics"
 
 
@@ -334,15 +336,16 @@ class Policy(nn.Module):
             raise ValueError(
                 f"latent_pose_frame '{self.latent_pose_frame}' not in {LATENT_POSE_FRAMES}"
             )
+        self.latent_pose_variational = self._cfg.latent_pose_variational
         if self._cfg.latent_pose_loss_weight > 0:
             self.latent_pose_head = self._build_mlp(
                 input_dim=action_input_dim,
                 hidden_dims=self._cfg.latent_pose_hidden_dims,
-                output_dim=4,
+                output_dim=8 if self.latent_pose_variational else 4,
             )
             logger.info(
                 f"Latent pose decoder, loss weight {self._cfg.latent_pose_loss_weight}, "
-                f"{self.latent_pose_frame} frame"
+                f"{self.latent_pose_frame} frame, variational {self.latent_pose_variational}"
             )
 
         self.contact_head: nn.Sequential | None = None
@@ -425,9 +428,23 @@ class Policy(nn.Module):
         [..., 4] the tee's planar pose (in `latent_pose_frame`) from the action head's input, None
         without the decoder.
         """
+        dist = self.predict_latent_pose_dist(latent)
+        return None if dist is None else dist[0]
+
+    def predict_latent_pose_dist(
+        self, latent: th.Tensor
+    ) -> tuple[th.Tensor, th.Tensor | None] | None:
+        """
+        The decoder's mean [..., 4] and log variance [..., 4] (None unless `latent_pose_variational`),
+        None without the decoder.
+        """
         if self.latent_pose_head is None:
             return None
-        return self.latent_pose_head(latent)
+        out = self.latent_pose_head(latent)
+        if not self.latent_pose_variational:
+            return out, None
+        mean, log_var = out.split(4, dim=-1)
+        return mean, log_var.clamp(LOG_VAR_MIN, LOG_VAR_MAX)
 
     def predict_contact(self, latent: th.Tensor) -> th.Tensor | None:
         """[...] the logits of the robot touching the tee from the action head's input, None without
