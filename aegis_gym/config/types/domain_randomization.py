@@ -13,6 +13,8 @@ class CutoutCfg(BaseCfg):
     fill: str = "black"  # black, color (a random solid colour per box), noise (uniform, new per frame)
     # each camera gets its own boxes (else the same boxes on all the cameras)
     per_camera: bool = False
+    # when new boxes are drawn: "episode" (held for the episode) or "step" (new boxes every env step)
+    resample: str = "episode"
 
 
 @dataclass(slots=True, frozen=True)
@@ -28,6 +30,24 @@ class CameraDropoutCfg(BaseCfg):
     fill: str = "black"
     # the cameras that may drop (`CameraName` values, e.g. "cam_scene"); empty: all
     cameras: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True, frozen=True)
+class TargetOcclusionCfg(BaseCfg):
+    """
+    A box over the goal (the target) in the images: centred on the goal's projection (+ a random offset),
+    drawn per episode, active from a start in [0, max_start_steps] for min_steps..max_steps (max_steps 0: to
+    the end of the episode). The sim only (the goal's privileged position); envs without a goal ignore it.
+    """
+
+    prob: float = 0.0  # per episode
+    cameras: list[str] = field(default_factory=lambda: ["cam_scene"])
+    size: list[int] = field(default_factory=lambda: [12, 24])  # [px], the box side
+    offset: int = 4  # [px], +- per axis from the goal's projection
+    max_start_steps: int = 0
+    min_steps: int = 0
+    max_steps: int = 0
+    fill: str = "color"  # black, color (a random solid colour per episode), noise (uniform, new per frame)
 
 
 @dataclass(slots=True, frozen=True)
@@ -72,6 +92,7 @@ class ImageAugCfg(ToggleCfg):
     cutout: CutoutCfg = field(default_factory=CutoutCfg)
     camera_dropout: CameraDropoutCfg = field(default_factory=CameraDropoutCfg)
     arm_distractors: ArmDistractorCfg = field(default_factory=ArmDistractorCfg)
+    target_occlusion: TargetOcclusionCfg = field(default_factory=TargetOcclusionCfg)
 
 
 @dataclass(slots=True, frozen=True)

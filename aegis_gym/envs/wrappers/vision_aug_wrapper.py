@@ -78,6 +78,8 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         ended = res[2].bool().nonzero().flatten()
         if len(ended):
             self._resample_aug_profile(ended)
+        if self._aug_profile and self._cfg.cutout.resample == "step":
+            self._aug_profile |= self._sample_cutouts(self.num_envs)
         return res
 
     def _init_aug_profile(self) -> dict[str, th.Tensor]:
@@ -94,6 +96,7 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             **self._sample_cutouts(N),
             **self._sample_camera_dropout(N),
             **self._sample_arm_distractors(N),
+            **self._sample_target_occlusion(N),
         }
 
     def _resample_aug_profile(self, envs_idx: th.Tensor) -> None:
@@ -130,6 +133,7 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             self._sample_cutouts(n)
             | self._sample_camera_dropout(n)
             | self._sample_arm_distractors(n)
+            | self._sample_target_occlusion(n)
         )
         for key, value in drawn.items():
             self._aug_profile[key][envs_idx] = value
@@ -176,6 +180,62 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             ),
             "dropout_color": th.rand(shape + (3,), device=dev),
         }
+
+    def _sample_target_occlusion(self, n: int) -> dict[str, th.Tensor]:
+        """The goal boxes of `n` envs: [n] activity, side [px], start and length [steps]; [n, 2] offset [px], [n, 3] colour."""
+        cfg = self._cfg.target_occlusion
+        dev = self.device
+        return {
+            "target_active": th.rand(n, device=dev) < cfg.prob,
+            "target_size": th.randint(cfg.size[0], cfg.size[1] + 1, (n,), device=dev),
+            "target_offset": th.randint(
+                -cfg.offset, cfg.offset + 1, (n, 2), device=dev
+            ),
+            "target_start": th.randint(0, cfg.max_start_steps + 1, (n,), device=dev),
+            "target_steps": th.randint(
+                cfg.min_steps, cfg.max_steps + 1, (n,), device=dev
+            ),
+            "target_color": th.rand(n, 3, device=dev),
+        }
+
+    def _apply_target_occlusion(self, im: th.Tensor, camera: int) -> th.Tensor:
+        cfg = self._cfg.target_occlusion
+        prof = self._aug_profile
+        name = IMAGE_MODALITIES[camera].value
+        goal = getattr(self._env, "goal_pose", None)
+        if name not in cfg.cameras or goal is None or not prof["target_active"].any():
+            return im
+        t = self._episode_steps
+        start, steps = prof["target_start"], prof["target_steps"]
+        on = prof["target_active"] & (t >= start) & ((steps <= 0) | (t < start + steps))
+        if not on.any():
+            return im
+        _N, C, H, W = im.shape
+        transform, fov, (width, height) = self._env.get_camera_view(CameraName(name))
+        pixels, in_front = project_points(
+            transform, goal[:, None, :3], fov, width, height
+        )
+        scale = th.tensor([W / width, H / height], device=im.device)
+        centre = pixels[:, 0] * scale + prof["target_offset"]  # [N, 2] (column, row)
+        half = prof["target_size"].float() / 2
+        cols = th.arange(W, device=im.device).view(1, 1, W)
+        rows = th.arange(H, device=im.device).view(1, H, 1)
+        in_box = (
+            ((cols - centre[:, 0, None, None]).abs() <= half[:, None, None])
+            & ((rows - centre[:, 1, None, None]).abs() <= half[:, None, None])
+            & (on & in_front[:, 0])[:, None, None]
+        ).unsqueeze(1)  # [N, 1, H, W]
+        if cfg.fill == "black":
+            replacement = th.zeros_like(im)
+        elif cfg.fill == "color":
+            replacement = prof["target_color"][:, :C, None, None].expand_as(im)
+        elif cfg.fill == "noise":
+            replacement = th.rand_like(im)
+        else:
+            raise ValueError(
+                f"Unknown target occlusion fill '{cfg.fill}', available: black, color, noise"
+            )
+        return th.where(in_box, replacement, im)
 
     def _sample_arm_distractors(self, n: int) -> dict[str, th.Tensor]:
         """[n, K] activity, anchor link, width [px], grey level; [n, K, 3] anchor offset and segment [m]."""
@@ -345,6 +405,9 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
 
         if aug.cutout.prob > 0.0:
             im = self._apply_cutout(im, camera)
+
+        if prof and aug.target_occlusion.prob > 0.0:
+            im = self._apply_target_occlusion(im, camera)
 
         if prof and aug.camera_dropout.prob > 0.0:
             im = self._apply_camera_dropout(im, camera)
