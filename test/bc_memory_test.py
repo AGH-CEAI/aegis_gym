@@ -427,6 +427,7 @@ def _training_runner(
     memory: dict,
     frame: str = "world",
     contact_loss_weight: float = 0.0,
+    variational: bool = False,
 ):
     from aegis_gym.config.types import BCCfg
 
@@ -447,6 +448,7 @@ def _training_runner(
         "latent_pose_loss_weight": latent_pose_loss_weight,
         "latent_pose_frame": frame,
         "contact_loss_weight": contact_loss_weight,
+        "latent_pose_variational": variational,
     }
     cfg = BCCfg.from_dict(data)
     env = _TrainingEnv()
@@ -665,3 +667,45 @@ def test_without_the_contact_head_no_contact_is_read_or_logged(tmp_path):
 
     assert runner._policy.contact_head is None
     assert "Loss/contact" not in runner.logger.scalars
+
+
+def test_the_variational_decoder_gives_a_mean_and_a_clamped_log_variance():
+    cfg = _policy_cfg(latent_pose_loss_weight=0.5)
+    cfg.latent_pose_variational = True
+    policy = Policy(
+        cfg_policy=cfg,
+        action_dim=2,
+        state_obs_dim=4,
+        num_cameras=3,
+        image_height=16,
+        image_width=16,
+        device=CPU,
+    )
+    _, latent = policy.forward_with_latent(
+        th.rand(NUM_ENVS, 9, 16, 16), th.rand(NUM_ENVS, 4)
+    )
+    mean, log_var = policy.predict_latent_pose_dist(latent)
+    assert mean.shape == log_var.shape == (NUM_ENVS, 4)
+    assert th.equal(policy.predict_latent_pose(latent), mean)
+    assert log_var.min() >= -8.0 and log_var.max() <= 4.0
+    plain = _policy(latent_pose_loss_weight=0.5)
+    _, latent = plain.forward_with_latent(
+        th.rand(NUM_ENVS, 9, 16, 16), th.rand(NUM_ENVS, 4)
+    )
+    assert plain.predict_latent_pose_dist(latent)[1] is None
+
+
+def test_the_variational_decoder_trains_with_the_nll_and_logs_its_std(tmp_path):
+    runner = _training_runner(tmp_path, 1.0, {"type": "none"}, variational=True)
+    before = {k: v.clone() for k, v in runner._policy.state_dict().items()}
+    runner.learn(num_learning_iterations=3)
+    scalars = runner.logger.scalars
+    after = runner._policy.state_dict()
+    assert any(
+        k.startswith("latent_pose_head") and not th.equal(before[k], after[k])
+        for k in before
+    )
+    assert len(scalars["BC/latent_pose_std"]) == 3 and all(
+        v > 0 for v in scalars["BC/latent_pose_std"]
+    )
+    assert all(math.isfinite(v) for v in scalars["Loss/latent_pose"])
