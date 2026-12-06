@@ -452,11 +452,12 @@ def test_the_world_model_needs_experts_and_a_memory():
         _policy("concat", IDENTITY, dynamics=DYNAMICS)
 
 
-def _prior_policy() -> Policy:
+def _prior_policy(**dynamics) -> Policy:
     th.manual_seed(0)
     return Policy(
         cfg_policy=_policy_cfg(
-            _multimodal("gpoe", dynamics=DYNAMICS | {"prior_expert": True}), IDENTITY
+            _multimodal("gpoe", dynamics=DYNAMICS | {"prior_expert": True} | dynamics),
+            IDENTITY,
         ),
         action_dim=2,
         state_obs_dim=9,
@@ -570,3 +571,47 @@ def test_the_prior_expert_drops_out_per_chunk_in_training_only():
     ]
 
     assert (trained == 0).all() and (acting > 0).all()
+
+
+def test_the_moments_prior_carries_the_joint_mean_and_log_variance():
+    policy = _prior_policy(prior_input="moments").eval()
+    latent_dim = policy._cfg.multimodal.latent_dim
+    assert policy.prior_transition is not None
+    memory = policy.initial_memory_state(2)
+    assert memory.latent.shape == (2, 2 * latent_dim)
+    rgb, state = th.rand(2, 9, 16, 16), th.rand(2, 9)
+    with th.no_grad():
+        _, memory = policy.step(rgb, state, memory, th.ones(2, dtype=th.bool))
+        joint = policy.last_fusion.joint
+        assert th.allclose(memory.latent, th.cat([joint.mean, joint.log_var], dim=-1))
+        actions = policy.sequence(
+            th.rand(4, 2, 9, 16, 16),
+            th.rand(4, 2, 9),
+            th.zeros(4, 2, dtype=th.bool),
+            burn_in=1,
+            executed_actions=th.zeros(4, 2, 2),
+        )
+    assert actions.shape == (3, 2, 2)
+    with pytest.raises(ValueError, match="prior_input"):
+        _prior_policy(prior_input="latent")
+
+
+def test_the_moments_prior_trains_with_its_kl(tmp_path):
+    runner = _training_runner(
+        tmp_path,
+        "gpoe",
+        0.01,
+        IDENTITY,
+        dynamics=DYNAMICS | {"prior_expert": True, "prior_input": "moments"},
+    )
+    before = {k: v.clone() for k, v in runner._policy.state_dict().items()}
+    runner.learn(num_learning_iterations=2)
+    after = runner._policy.state_dict()
+    assert all(
+        math.isfinite(v) for v in runner.logger.scalars["BC/world_model_dynamics_kl"]
+    )
+    assert any(
+        not th.equal(before[k], after[k])
+        for k in before
+        if k.startswith("prior_transition.")
+    )

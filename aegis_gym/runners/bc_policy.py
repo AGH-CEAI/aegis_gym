@@ -1,5 +1,5 @@
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any, NamedTuple
 
 import torch as th
@@ -86,6 +86,25 @@ MemoryState = tuple[th.Tensor, ...]
 # the variational latent pose decoder's log variance range (as the multimodal experts')
 LOG_VAR_MIN, LOG_VAR_MAX = -8.0, 4.0
 DYNAMICS_EXPERT = "dynamics"
+
+
+class MomentsTransition(nn.Module):
+    """p(z_t | mean_{t-1}, log var_{t-1}, a_{t-1}): a diagonal Gaussian over the latent from the last joint's moments."""
+
+    def __init__(self, latent_dim: int, action_dim: int, hidden_dims: Sequence[int]):
+        super().__init__()
+        from enc_mem_dec.multimodal import GaussianExpertHead
+
+        layers: list[nn.Module] = []
+        input_dim = 2 * latent_dim + action_dim
+        for dim in hidden_dims:
+            layers += [nn.Linear(input_dim, dim), nn.LayerNorm(dim), nn.SiLU()]
+            input_dim = dim
+        self.net = nn.Sequential(*layers)
+        self.head = GaussianExpertHead(input_dim, latent_dim)
+
+    def forward(self, moments: th.Tensor, action: th.Tensor) -> Any:
+        return self.head(self.net(th.cat([moments, action], dim=-1)))
 
 
 class PriorMemoryState(NamedTuple):
@@ -392,6 +411,17 @@ class Policy(nn.Module):
                 f"{cfg_dyn.reward_weight}, detached policy {cfg_dyn.detach_policy}, KL "
                 f"balance {cfg_dyn.kl_balance}, free nats {cfg_dyn.free_nats}"
             )
+        self.prior_transition: nn.Module | None = None
+        if cfg_dyn.enabled and cfg_dyn.prior_expert:
+            if cfg_dyn.prior_input not in ("sample", "moments"):
+                raise ValueError(
+                    f"multimodal.dynamics.prior_input '{cfg_dyn.prior_input}' not in ('sample', 'moments')"
+                )
+            if cfg_dyn.prior_input == "moments":
+                self.prior_transition = MomentsTransition(
+                    self._cfg.multimodal.latent_dim, action_dim, cfg_dyn.hidden_dims
+                )
+                logger.info("Prior expert from the last joint mean and log variance")
 
         self.pose_head: nn.Sequential | None = None
         if self.use_pose_head:
@@ -466,9 +496,10 @@ class Policy(nn.Module):
             return state
         latent_dim = self._cfg.multimodal.latent_dim
         action_dim = self.action_head[-1].out_features
+        carry_dim = latent_dim * (2 if self.prior_transition is not None else 1)
         return PriorMemoryState(
             state,
-            th.zeros(batch_size, latent_dim, device=device),
+            th.zeros(batch_size, carry_dim, device=device),
             th.zeros(batch_size, action_dim, device=device),
             th.zeros(batch_size, dtype=th.bool, device=device),
         )
@@ -521,7 +552,7 @@ class Policy(nn.Module):
         actions = self.action_head(y)
         next_state = PriorMemoryState(
             memory_state,
-            features,
+            self._last_carry,
             actions.detach().clamp(-1.0, 1.0),
             th.ones_like(prior_state.valid),
         )
@@ -677,20 +708,23 @@ class Policy(nn.Module):
             if present is not None
             else None
         )
-        latents, outs = [], []
+        latents, outs, priors = [], [], []
         for t in range(num_steps):
             valid = valid & ~episode_starts[t]
-            latent = self._fuse_with_prior(
+            features = self._fuse_with_prior(
                 {k: v[t] for k, v in encoded.items()},
                 latent,
                 action,
                 valid if keep_prior is None else valid & keep_prior,
                 present,
             )
-            latents.append(latent)
+            latent = self._last_carry
+            latents.append(features)
             outs.append(self._last_step_fusion)
+            priors.append(self._last_step_prior)
             action, valid = executed_actions[t], th.ones_like(valid)
         self.last_fusion = _stack_fusions(outs)
+        self._chunk_priors = priors
         return th.stack(latents), latent, valid
 
     def _encode(self, rgb_obs: th.Tensor, state_obs: th.Tensor) -> dict[str, th.Tensor]:
@@ -705,17 +739,29 @@ class Policy(nn.Module):
         has_last: th.Tensor,
         present: dict[str, th.Tensor] | None,
     ) -> th.Tensor:
-        """One step's fusion with the joint transition's prediction as the `dynamics` expert."""
-        prior = self.dynamics.predict_joint(last_latent, last_action)
+        """
+        One step's fusion with the prior expert: the joint transition's prediction from the carried
+        `last_latent` (`prior_input` "sample"), or `prior_transition`'s from the carried joint mean and log
+        variance ("moments"). Returns the features; `_last_carry` is what the next step carries.
+        """
+        if self.prior_transition is not None:
+            prior = self.prior_transition(last_latent, last_action)
+        else:
+            prior = self.dynamics.predict_joint(last_latent, last_action)
         out = self.multimodal.fuse(
             encoded,
             present=(present or {}) | {DYNAMICS_EXPERT: has_last},
             extras={DYNAMICS_EXPERT: prior},
         )
         self._last_step_fusion = out
+        self._last_step_prior = (prior, has_last)
+        features = out.latent
         if out.joint is not None and not th.is_grad_enabled():
-            return out.joint.mean
-        return out.latent
+            features = out.joint.mean
+        self._last_carry = features
+        if self.prior_transition is not None:
+            self._last_carry = th.cat([out.joint.mean, out.joint.log_var], dim=-1)
+        return features
 
     def _multimodal_inputs(
         self, rgb_obs: th.Tensor, state_obs: th.Tensor
@@ -808,7 +854,7 @@ class Policy(nn.Module):
             expert_valid = present[:-1] & present[1:]
         from enc_mem_dec.multimodal import Gaussian
 
-        return self.dynamics.losses(
+        losses = self.dynamics.losses(
             expert_latents=expert_latents[:-1],
             joint_latent=latent[:-1],
             next_experts=Gaussian(mean[1:], log_var[1:]),
@@ -818,6 +864,31 @@ class Policy(nn.Module):
             valid=~episode_starts[1:],
             expert_valid=expert_valid,
         )
+        if self.prior_transition is not None and getattr(self, "_chunk_priors", None):
+            losses["dynamics_kl"] = losses["dynamics_kl"] + self._prior_kl(
+                Gaussian(joint_mean, joint_log_var)
+            )
+        return losses
+
+    def _prior_kl(self, observation_posterior: Any) -> th.Tensor:
+        """
+        The KL of the observation posterior [time, batch, latent] to the `prior_transition`'s prediction
+        of the same step, over the steps where the prior existed (balanced / clipped as the dynamics KL).
+        """
+        from enc_mem_dec.multimodal import Gaussian, balanced_kl
+
+        prior = Gaussian(
+            th.stack([p.mean for p, _ in self._chunk_priors]),
+            th.stack([p.log_var for p, _ in self._chunk_priors]),
+        )
+        valid = th.stack([v for _, v in self._chunk_priors]).float()
+        kl = balanced_kl(
+            observation_posterior,
+            prior,
+            self.dynamics.kl_balance,
+            self.dynamics.free_nats,
+        )
+        return (kl * valid).sum() / valid.sum().clamp(min=1.0)
 
     def expert_kl(self) -> th.Tensor | None:
         """The experts' KL to N(0, I) of the last features, None without experts."""

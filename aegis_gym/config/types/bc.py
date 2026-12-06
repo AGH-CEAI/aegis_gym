@@ -77,6 +77,10 @@ class DynamicsCfg(BaseCfg):
     kl_balance: float | None = None
     # each dynamics KL clipped from below at this many nats (no gradient below it); 0: none
     free_nats: float = 0.0
+    # what the prior expert predicts from: "sample" (the last step's joint latent, the joint transition of
+    # the world model) or "moments" (the last step's joint mean and log variance, its own transition
+    # trained with the KL to the next observation posterior - a filter carrying its uncertainty)
+    prior_input: str = "sample"
 
 
 @dataclass(slots=True)
