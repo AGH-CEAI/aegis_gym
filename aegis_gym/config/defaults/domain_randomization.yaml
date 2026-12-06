@@ -18,6 +18,7 @@ image_aug:
         count: 1  # boxes per image: 1..count
         fill: "black"  # black, color (a random solid colour per box), noise (new per frame)
         per_camera: False  # each camera its own boxes (else the same on all)
+        resample: "episode"  # new boxes per "episode" or every "step"
     # per camera and episode, the policy not told; max_steps 0: the whole episode
     camera_dropout:
         prob: 0.0
@@ -39,6 +40,16 @@ image_aug:
         offset: 0.03  # [m], +- per axis from the link origin
         width: [6, 14]  # [px]
         value: [0.0, 0.2]  # the grey level
+    # a box over the goal (the target), per episode, the sim only; max_steps 0: to the episode end
+    target_occlusion:
+        prob: 0.0
+        cameras: ["cam_scene"]
+        size: [12, 24]  # [px], the box side
+        offset: 4  # [px], +- per axis from the goal's projection
+        max_start_steps: 0
+        min_steps: 0
+        max_steps: 0
+        fill: "color"  # black, color, noise (new per frame)
 pd_gains:
     enabled: True
     kp_noise: 0.10

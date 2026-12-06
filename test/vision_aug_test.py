@@ -11,6 +11,7 @@ from aegis_gym.config.types import (
     CameraDropoutCfg,
     CutoutCfg,
     ImageAugCfg,
+    TargetOcclusionCfg,
 )
 from aegis_gym.envs.wrappers import VisionAugEnvWrapper
 
@@ -316,3 +317,90 @@ def test_arm_distractors_only_on_their_cameras_and_with_prob_0_none():
 
     assert (on["cam_tool_left"] == 0.5).all() and (on["cam_scene"] == 0.1).any()
     assert all((off[m.value] == 0.5).all() for m in IMAGE_MODALITIES)
+
+
+def test_step_resampling_draws_new_boxes_every_step():
+    per_step = _wrapper(_no_photometric(prob=1.0, max_size=8, resample="step"))
+    per_episode = _wrapper(_no_photometric(prob=1.0, max_size=8))
+    for w in (per_step, per_episode):
+        w._env.step = lambda actions: (
+            None,
+            None,
+            th.zeros(NUM_ENVS, dtype=th.bool),
+            {},
+        )
+    key = IMAGE_MODALITIES[0].value
+
+    frames = {}
+    for name, w in (("step", per_step), ("episode", per_episode)):
+        first = w._augment(_images())[key]
+        w.step(th.zeros(NUM_ENVS, 2))
+        frames[name] = (first, w._augment(_images())[key])
+
+    assert not th.equal(*frames["step"])
+    assert th.equal(*frames["episode"])
+
+
+def _target_wrapper(**cfg) -> VisionAugEnvWrapper:
+    """A camera at the origin looking along -z (fov 90 deg), the goal 1 m in front of it (the image centre)."""
+    aug = _no_photometric()
+    aug = ImageAugCfg(
+        **{f: getattr(aug, f) for f in aug.__slots__}
+        | {
+            "target_occlusion": TargetOcclusionCfg(
+                **({"fill": "black", "size": [4, 4], "offset": 0} | cfg)
+            )
+        }
+    )
+    wrapper = _wrapper(aug)
+    wrapper._env.goal_pose = th.tensor([0.0, 0.0, -1.0]).expand(NUM_ENVS, 3)
+    wrapper._env.get_camera_view = lambda camera: (
+        th.eye(4).expand(NUM_ENVS, 4, 4),
+        90.0,
+        RES,
+    )
+    wrapper._env.step = lambda actions: (
+        None,
+        None,
+        th.zeros(NUM_ENVS, dtype=th.bool),
+        {},
+    )
+    return wrapper
+
+
+def test_the_target_box_covers_the_goal_projection():
+    out = _target_wrapper(prob=1.0)._augment(_images())["cam_scene"][:, 0]  # [N, H, W]
+
+    covered = (out == 0.0).nonzero()
+    assert (
+        covered[:, 1].min() >= 6 and covered[:, 1].max() <= 10
+    )  # rows around the centre (8)
+    assert covered[:, 2].min() >= 6 and covered[:, 2].max() <= 10
+    assert (out == 0.0).flatten(1).any(dim=1).all()  # every env
+    assert (out[:, :5] == 0.5).all()
+
+
+def test_the_target_box_only_on_its_cameras_with_its_window_and_needs_a_goal():
+    on = _target_wrapper(prob=1.0)._augment(_images())
+    assert (on["cam_tool_left"] == 0.5).all() and (on["cam_scene"] == 0.0).any()
+    assert all(
+        (_target_wrapper(prob=0.0)._augment(_images())[m.value] == 0.5).all()
+        for m in IMAGE_MODALITIES
+    )
+
+    windowed = _target_wrapper(prob=1.0, max_start_steps=0, min_steps=2, max_steps=2)
+    seen = []
+    for _ in range(4):
+        seen.append(bool((windowed._augment(_images())["cam_scene"] == 0.0).any()))
+        windowed.step(th.zeros(NUM_ENVS, 2))
+    assert seen == [True, True, False, False]
+
+    no_goal = _wrapper(
+        ImageAugCfg(
+            **{f: getattr(_no_photometric(), f) for f in _no_photometric().__slots__}
+            | {"target_occlusion": TargetOcclusionCfg(prob=1.0)}
+        )
+    )
+    assert all(
+        (no_goal._augment(_images())[m.value] == 0.5).all() for m in IMAGE_MODALITIES
+    )

@@ -22,6 +22,7 @@ from .domain_randomization import (
     MaxSpeedCfg,
     ObjectColorCfg,
     PDGainCfg,
+    TargetOcclusionCfg,
 )
 from .enum_types import (
     CAMERAS_LINKS,
@@ -90,6 +91,7 @@ __all__ = [
     "PolicyCfg",
     "RLCfg",
     "RobotCfg",
+    "TargetOcclusionCfg",
     "ToggleCfg",
     "VisionEncoderCfg",
 ]
