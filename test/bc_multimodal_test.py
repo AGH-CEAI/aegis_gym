@@ -213,7 +213,12 @@ def test_multimodal_config_errors():
 
 
 def _training_runner(
-    tmp_path, fusion: str, kl_weight: float, memory: dict, **multimodal
+    tmp_path,
+    fusion: str,
+    kl_weight: float,
+    memory: dict,
+    policy: dict | None = None,
+    **multimodal,
 ) -> BehaviorCloningRunner:
     data = yaml.safe_load(DEFAULT_BC_CFG.read_text())
     data |= {
@@ -231,7 +236,7 @@ def _training_runner(
         "state_obs": STATE_OBS,
         "memory": memory,
         "multimodal": _multimodal(fusion, kl_weight=kl_weight, **multimodal),
-    }
+    } | (policy or {})
     cfg = BCCfg.from_dict(data)
     env = _TrainingEnv()
     runner = object.__new__(BehaviorCloningRunner)
@@ -634,3 +639,63 @@ def test_a_trained_moments_student_can_be_deep_copied_for_the_evaluation():
     policy.clear_transient_state()
     clone = copy.deepcopy(policy)
     assert clone.prior_transition is not None
+
+
+def test_the_per_expert_pose_decoders_read_each_camera_expert(tmp_path):
+    cfg = _policy_cfg(_multimodal("gpoe"), IDENTITY)
+    cfg.expert_pose_loss_weight = 1.0
+    cfg.expert_pose_modalities = ["camera_1", "camera_2"]
+    policy = Policy(
+        cfg_policy=cfg,
+        action_dim=2,
+        state_obs_dim=9,
+        num_cameras=3,
+        image_height=16,
+        image_width=16,
+        device=CPU,
+        state_obs_dims=STATE_DIMS,
+    )
+    rgb, state = th.rand(4, 2, 9, 16, 16), th.rand(4, 2, 9)
+    policy.sequence(rgb, state, th.zeros(4, 2, dtype=th.bool), burn_in=0)
+    preds = policy.predict_expert_poses((4, 2))
+    assert set(preds) == {"camera_1", "camera_2"} and all(
+        p.shape == (4, 2, 4) for p in preds.values()
+    )
+    cfg.expert_pose_modalities = ["camera_9"]
+    with pytest.raises(ValueError, match="expert_pose_modalities"):
+        Policy(
+            cfg_policy=cfg,
+            action_dim=2,
+            state_obs_dim=9,
+            num_cameras=3,
+            image_height=16,
+            image_width=16,
+            device=CPU,
+            state_obs_dims=STATE_DIMS,
+        )
+
+
+def test_the_per_expert_pose_decoders_train_and_log_their_errors(tmp_path):
+    assert (
+        _training_runner(tmp_path, "gpoe", 0.0, IDENTITY)._policy.expert_pose_heads
+        is None
+    )
+    runner = _training_runner(
+        tmp_path,
+        "gpoe",
+        0.0,
+        IDENTITY,
+        policy={
+            "expert_pose_loss_weight": 1.0,
+            "expert_pose_modalities": ["camera_1", "camera_2"],
+        },
+    )
+    before = {k: v.clone() for k, v in runner._policy.state_dict().items()}
+    runner.learn(num_learning_iterations=2)
+    after = runner._policy.state_dict()
+    assert any(
+        not th.equal(before[k], after[k])
+        for k in before
+        if k.startswith("expert_pose_heads.camera_1")
+    )
+    assert len(runner.logger.scalars["BC/expert_pose_err_cm_camera_1"]) == 2

@@ -367,6 +367,33 @@ class Policy(nn.Module):
                 f"{self.latent_pose_frame} frame, variational {self.latent_pose_variational}"
             )
 
+        self.expert_pose_heads: nn.ModuleDict | None = None
+        if self._cfg.expert_pose_loss_weight > 0:
+            if self.multimodal is None:
+                raise ValueError(
+                    "expert_pose_loss_weight needs the multimodal fusion (per-modality experts)"
+                )
+            names = self.multimodal.encoders.names
+            unknown = [m for m in self._cfg.expert_pose_modalities if m not in names]
+            if unknown:
+                raise ValueError(
+                    f"expert_pose_modalities {unknown} not among the experts {names}"
+                )
+            self.expert_pose_heads = nn.ModuleDict(
+                {
+                    m: self._build_mlp(
+                        input_dim=self._cfg.multimodal.latent_dim,
+                        hidden_dims=self._cfg.expert_pose_hidden_dims,
+                        output_dim=4,
+                    )
+                    for m in self._cfg.expert_pose_modalities
+                }
+            )
+            logger.info(
+                f"Per-expert tee pose decoders on {self._cfg.expert_pose_modalities}, "
+                f"loss weight {self._cfg.expert_pose_loss_weight}"
+            )
+
         self.contact_head: nn.Sequential | None = None
         if self._cfg.contact_loss_weight > 0:
             self.contact_head = self._build_mlp(
@@ -475,6 +502,24 @@ class Policy(nn.Module):
             return out, None
         mean, log_var = out.split(4, dim=-1)
         return mean, log_var.clamp(LOG_VAR_MIN, LOG_VAR_MAX)
+
+    def predict_expert_poses(
+        self, batch_shape: tuple[int, ...]
+    ) -> dict[str, th.Tensor]:
+        """
+        The per-expert tee pose decoders' [*batch_shape, 4] predictions from the last fusion's expert means (the
+        steps of the last forward pass, flattened as `batch_shape`), {} without the decoders.
+        """
+        out = self.last_fusion
+        if self.expert_pose_heads is None or out is None or out.experts is None:
+            return {}
+        names = self.multimodal.encoders.names
+        mean = out.experts.mean
+        mean = mean.reshape(*batch_shape, *mean.shape[-2:])
+        return {
+            m: head(mean[..., names.index(m), :])
+            for m, head in self.expert_pose_heads.items()
+        }
 
     def predict_contact(self, latent: th.Tensor) -> th.Tensor | None:
         """[...] the logits of the robot touching the tee from the action head's input, None without
