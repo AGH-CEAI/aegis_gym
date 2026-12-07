@@ -311,6 +311,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
             total_latent_pose_pos_err = 0.0
             total_latent_pose_yaw_err = 0.0
             total_latent_pose_std = 0.0
+            expert_pose_err: dict[str, float] = {}
             total_contact_loss = th.tensor(0.0, device=self.device)
             contact_sums = dict.fromkeys(
                 ("contact_accuracy", "contact_recall", "contact_rate"), 0.0
@@ -333,6 +334,27 @@ class BehaviorCloningRunner(BasePolicyRunner):
                         batch["rgb_obs"], batch["robot_pose"]
                     )
                 pred_poses = self._policy.predict_pose(batch["rgb_obs"])
+                expert_pose_loss = th.tensor(0.0, device=self.device)
+                if getattr(self._policy, "expert_pose_heads", None) is not None:
+                    goals = batch["goal_poses"] if self._decoder_in_goal_frame else None
+                    target = latent_pose_target(batch["object_poses"], goals)
+                    expert_preds = self._policy.predict_expert_poses(
+                        tuple(target.shape[:-1])
+                    )
+                    expert_pose_loss = (
+                        self.cfg_train.policy.expert_pose_loss_weight
+                        * th.stack(
+                            [F.mse_loss(p, target) for p in expert_preds.values()]
+                        ).mean()
+                    )
+                    for name, p in expert_preds.items():
+                        err, _ = latent_pose_errors(
+                            p.detach(), batch["object_poses"], goals
+                        )
+                        key = f"expert_pose_err_cm_{name}"
+                        expert_pose_err[key] = (
+                            expert_pose_err.get(key, 0.0) + 100 * err.mean().item()
+                        )
                 latent_pose_loss = th.tensor(0.0, device=self.device)
                 dist = self._policy.predict_latent_pose_dist(latent)
                 pred_latent_pose = None if dist is None else dist[0]
@@ -421,6 +443,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     + contact_loss
                     + expert_kl_loss
                     + world_model_loss
+                    + expert_pose_loss
                 )
 
                 # Backward pass
@@ -461,6 +484,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 )
                 if self._policy.latent_pose_variational:
                     bc_stats["latent_pose_std"] = total_latent_pose_std / num_batches
+            for name, value in expert_pose_err.items():
+                bc_stats[name] = value / num_batches
 
             if self._policy.contact_head is not None:
                 for name, value in contact_sums.items():

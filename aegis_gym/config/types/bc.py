@@ -137,6 +137,13 @@ class PolicyBCCfg(BaseCfg):
     # the decoder as a Gaussian: a mean and a log variance per output, trained with the Gaussian NLL (its
     # confidence in the tee pose) instead of the MSE; the mean is the decoded pose
     latent_pose_variational: bool = False
+    # per-expert tee pose decoders (multimodal): a small MLP per listed modality expert decodes the tee pose from
+    # that expert's mean alone, its MSE weighted by this (0: none) - forces e.g. the tool cameras to encode the tee
+    expert_pose_loss_weight: float = 0.0
+    expert_pose_modalities: list[str] = field(
+        default_factory=lambda: ["camera_0", "camera_1", "camera_2"]
+    )
+    expert_pose_hidden_dims: list[int] = field(default_factory=lambda: [64])
     # a binary head predicting the robot's contact with the tee (the env's privileged `tee_contact`)
     # from the action head's input, its BCE loss weighted by this (0: no head)
     contact_loss_weight: float = 0.0
