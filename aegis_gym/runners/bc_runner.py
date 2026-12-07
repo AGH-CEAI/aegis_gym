@@ -1033,6 +1033,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
     def load_inference_policy(self, path: Path, device: th.device) -> Any:
         """A copy of the student with the weights of the checkpoint `path`, in the eval mode."""
         checkpoint = th.load(path, map_location=device, weights_only=False)
+        clear = getattr(self._policy, "clear_transient_state", None)
+        if clear is not None:
+            clear()
         policy = copy.deepcopy(self._policy).to(device)
         policy.load_state_dict(checkpoint["model_state_dict"])
         return policy.eval()

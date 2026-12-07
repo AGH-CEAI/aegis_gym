@@ -615,3 +615,22 @@ def test_the_moments_prior_trains_with_its_kl(tmp_path):
         for k in before
         if k.startswith("prior_transition.")
     )
+
+
+def test_a_trained_moments_student_can_be_deep_copied_for_the_evaluation():
+    import copy
+
+    policy = _prior_policy(prior_input="moments").train()
+    rgb, state = th.rand(4, 2, 9, 16, 16), th.rand(4, 2, 9)
+    policy.sequence(
+        rgb,
+        state,
+        th.zeros(4, 2, dtype=th.bool),
+        burn_in=0,
+        executed_actions=th.rand(4, 2, 2),
+    )
+    with pytest.raises(RuntimeError):
+        copy.deepcopy(policy)  # the graph's tensors cached by the training pass
+    policy.clear_transient_state()
+    clone = copy.deepcopy(policy)
+    assert clone.prior_transition is not None

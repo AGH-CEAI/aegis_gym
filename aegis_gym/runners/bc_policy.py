@@ -890,6 +890,18 @@ class Policy(nn.Module):
         )
         return (kl * valid).sum() / valid.sum().clamp(min=1.0)
 
+    def clear_transient_state(self) -> None:
+        """Drops the cached outputs of the last forward passes (tensors in the autograd graph cannot be deep-copied)."""
+        for name in (
+            "last_fusion",
+            "_last_step_fusion",
+            "_last_step_prior",
+            "_last_carry",
+            "_chunk_priors",
+        ):
+            if hasattr(self, name):
+                setattr(self, name, None)
+
     def expert_kl(self) -> th.Tensor | None:
         """The experts' KL to N(0, I) of the last features, None without experts."""
         if self.last_fusion is None or self.last_fusion.experts is None:
