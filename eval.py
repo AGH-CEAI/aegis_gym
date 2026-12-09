@@ -75,6 +75,11 @@ def main():
         argv=args, device=device, task=task, source_task_id=get_source_task_id(args)
     )
     cfg: ExpConfig = ConfigManager.get_config()
+    if args.eval_tee_color:
+        name = apply_eval_tee_color(cfg, args.eval_tee_color)
+        logger.info(
+            f"Evaluating with the tee rendered {name}: {cfg.env_cfg.env_specific_dict['tee_color']}"
+        )
 
     env: BaseEnv = create_env(cfg)
 
@@ -161,6 +166,37 @@ def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     logger.info(f"Previews reported to: {target.get_output_log_web_page()}")
 
 
+# the tee-colour randomization palette of push_t (black, green)
+TEE_COLORS = {"black": (0.02, 0.02, 0.02), "green": (0.1, 0.6, 0.15)}
+
+
+def parse_tee_color(spec: str) -> tuple[str, tuple[float, float, float]]:
+    """`--eval-tee-color`: a palette name or `r,g,b` in [0, 1] -> (the name in the titles, the colour)."""
+    if spec in TEE_COLORS:
+        return spec, TEE_COLORS[spec]
+    try:
+        rgb = tuple(float(v) for v in spec.split(","))
+    except ValueError:
+        rgb = ()
+    if len(rgb) != 3 or not all(0.0 <= v <= 1.0 for v in rgb):
+        raise ValueError(
+            f"--eval-tee-color: {list(TEE_COLORS)} or r,g,b in [0, 1], got {spec!r}"
+        )
+    return "rgb" + "_".join(f"{v:g}" for v in rgb), rgb
+
+
+def apply_eval_tee_color(cfg: ExpConfig, spec: str) -> str:
+    """Renders the tee in `spec`'s colour in every episode (before the env is created); its name."""
+    name, rgb = parse_tee_color(spec)
+    env_dict = cfg.env_cfg.env_specific_dict
+    if "tee_color" not in env_dict:
+        raise ValueError("--eval-tee-color needs an env with `tee_color` (push_t)")
+    env_dict["tee_color"] = list(rgb)
+    # the domain randomization would otherwise recolour the tee per episode
+    cfg.dr_cfg.object_color.enabled = False
+    return name
+
+
 def get_eval_target_task(args: LaunchArgs) -> Task:
     """The ClearML training task whose checkpoints are evaluated (`--evaluate-checkpoints`)."""
     is_rl = args.algorithm == Algorithm.RL
@@ -209,6 +245,9 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         env = VisionAugEnvWrapper(
             env=env, cfg_image_aug=cfg.dr_cfg.image_aug, cfg_env=cfg.env_cfg
         )
+    if args.eval_tee_color:
+        tee = f"tee_{parse_tee_color(args.eval_tee_color)[0]}"
+        condition = f"{condition}_{tee}" if condition else tee
     evaluator = create_policy_evaluator(
         env=env,
         cfg=cfg,

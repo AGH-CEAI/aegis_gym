@@ -67,6 +67,7 @@ class LaunchArgs:
     eval_camera_blackout: str | None = None
     eval_blackout_fill: str | None = None
     eval_tag: str | None = None
+    eval_tee_color: str | None = None
 
     def get_raw_args(self) -> Any:
         return self._args_raw
@@ -313,6 +314,15 @@ def parse_arguments(
         help="With `--eval-camera-blackout`: black, color (a solid colour per episode; default) or noise.",
     )
     p.add_argument(
+        "--eval-tee-color",
+        default=None,
+        help=(
+            "With `--evaluate-checkpoints`: the tee rendered in this colour in every episode (push_t, "
+            "`green`, `black` or `r,g,b` in [0, 1]; the tee-colour randomization off), reported as "
+            "`..._tee_<name>`. Combines with `--eval-dr-seed` / `--eval-camera-blackout`."
+        ),
+    )
+    p.add_argument(
         "--eval-tag",
         default=None,
         help=(
@@ -379,4 +389,5 @@ def parse_arguments(
         eval_camera_blackout=args.eval_camera_blackout,
         eval_blackout_fill=args.eval_blackout_fill,
         eval_tag=args.eval_tag,
+        eval_tee_color=args.eval_tee_color,
     )
