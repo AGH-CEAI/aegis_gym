@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -76,7 +77,7 @@ def main():
     )
     cfg: ExpConfig = ConfigManager.get_config()
     if args.eval_tee_color:
-        name = apply_eval_tee_color(cfg, args.eval_tee_color)
+        cfg, name = apply_eval_tee_color(cfg, args.eval_tee_color)
         logger.info(
             f"Evaluating with the tee rendered {name}: {cfg.env_cfg.env_specific_dict['tee_color']}"
         )
@@ -185,16 +186,18 @@ def parse_tee_color(spec: str) -> tuple[str, tuple[float, float, float]]:
     return "rgb" + "_".join(f"{v:g}" for v in rgb), rgb
 
 
-def apply_eval_tee_color(cfg: ExpConfig, spec: str) -> str:
-    """Renders the tee in `spec`'s colour in every episode (before the env is created); its name."""
+def apply_eval_tee_color(cfg: ExpConfig, spec: str) -> tuple[ExpConfig, str]:
+    """Renders the tee in `spec`'s colour in every episode (before the env is created): the config
+    to create the env from and the colour's name."""
     name, rgb = parse_tee_color(spec)
     env_dict = cfg.env_cfg.env_specific_dict
     if "tee_color" not in env_dict:
         raise ValueError("--eval-tee-color needs an env with `tee_color` (push_t)")
     env_dict["tee_color"] = list(rgb)
     # the domain randomization would otherwise recolour the tee per episode
-    cfg.dr_cfg.object_color.enabled = False
-    return name
+    object_color = dataclasses.replace(cfg.dr_cfg.object_color, enabled=False)
+    dr_cfg = dataclasses.replace(cfg.dr_cfg, object_color=object_color)
+    return dataclasses.replace(cfg, dr_cfg=dr_cfg), name
 
 
 def get_eval_target_task(args: LaunchArgs) -> Task:
