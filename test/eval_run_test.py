@@ -37,3 +37,31 @@ def test_run_eval_steps_the_policy_without_the_autograd_graph():
     assert not any(a.requires_grad for a in env.actions)
     assert metrics["mean_reward"] == 4.0
     assert metrics["mean_episode_length"] == 4.0
+
+
+def test_the_eval_tee_colour_takes_a_palette_name_or_rgb():
+    import pytest
+
+    from eval import parse_tee_color
+
+    assert parse_tee_color("green") == ("green", (0.1, 0.6, 0.15))
+    assert parse_tee_color("black") == ("black", (0.02, 0.02, 0.02))
+    assert parse_tee_color("0.5,0.25,1") == ("rgb0.5_0.25_1", (0.5, 0.25, 1.0))
+    with pytest.raises(ValueError, match="eval-tee-color"):
+        parse_tee_color("1.5,0,0")
+    with pytest.raises(ValueError, match="eval-tee-color"):
+        parse_tee_color("red")
+
+
+def test_the_eval_tee_colour_overrides_the_env_and_switches_off_its_randomization():
+    from types import SimpleNamespace
+
+    from eval import apply_eval_tee_color
+
+    cfg = SimpleNamespace(
+        env_cfg=SimpleNamespace(env_specific_dict={"tee_color": [0.02, 0.02, 0.02]}),
+        dr_cfg=SimpleNamespace(object_color=SimpleNamespace(enabled=True)),
+    )
+    assert apply_eval_tee_color(cfg, "green") == "green"
+    assert cfg.env_cfg.env_specific_dict["tee_color"] == [0.1, 0.6, 0.15]
+    assert cfg.dr_cfg.object_color.enabled is False
