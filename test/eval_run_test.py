@@ -56,12 +56,23 @@ def test_the_eval_tee_colour_takes_a_palette_name_or_rgb():
 def test_the_eval_tee_colour_overrides_the_env_and_switches_off_its_randomization():
     from types import SimpleNamespace
 
+    from aegis_gym.config.types import ExpConfig
+    from aegis_gym.config.types.domain_randomization import DomainRandomizationCfg
     from eval import apply_eval_tee_color
 
-    cfg = SimpleNamespace(
+    # the configs are frozen dataclasses: the DR one is real, the others aren't touched
+    cfg = ExpConfig(
+        logger_cfg=None,
+        rl_cfg=None,
+        bc_cfg=None,
         env_cfg=SimpleNamespace(env_specific_dict={"tee_color": [0.02, 0.02, 0.02]}),
-        dr_cfg=SimpleNamespace(object_color=SimpleNamespace(enabled=True)),
+        robot_cfg=None,
+        dr_cfg=DomainRandomizationCfg.from_dict({"object_color": {"enabled": True}}),
+        debug_cfg=None,
+        args=None,
     )
-    assert apply_eval_tee_color(cfg, "green") == "green"
-    assert cfg.env_cfg.env_specific_dict["tee_color"] == [0.1, 0.6, 0.15]
-    assert cfg.dr_cfg.object_color.enabled is False
+    evaluated, name = apply_eval_tee_color(cfg, "green")
+    assert name == "green"
+    assert evaluated.env_cfg.env_specific_dict["tee_color"] == [0.1, 0.6, 0.15]
+    assert evaluated.dr_cfg.object_color.enabled is False
+    assert evaluated.dr_cfg.image_aug == cfg.dr_cfg.image_aug
