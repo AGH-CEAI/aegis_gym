@@ -118,6 +118,29 @@ def test_bc_checkpoints_are_listed_by_their_prefix():
     assert not has_clearml_checkpoint(task, "checkpoint_0100")
 
 
+def test_checkpoints_of_an_older_bc_run_are_named_after_their_files(import_model):
+    # the older BC runs named the artifacts `model_<N>`, their models are `checkpoint_<N>`
+    task = _source_task(
+        artifacts={
+            "model_50": _artifact("https://files/bc/model_50/checkpoint_0050.pt"),
+            "model_100": _artifact("https://files/bc/model_100/checkpoint_0100.pt"),
+            "model_best": _artifact("https://files/bc/model_best/model_best.pt"),
+        }
+    )
+
+    assert list_clearml_checkpoints(task, checkpoint_prefix(Algorithm.BC)) == [
+        (50, "checkpoint_0050"),
+        (100, "checkpoint_0100"),
+    ]
+    assert list_clearml_checkpoints(task, checkpoint_prefix(Algorithm.RL)) == []
+    assert has_clearml_checkpoint(task, "model_best")
+    assert get_clearml_checkpoint(task, "checkpoint_0100") == Path(
+        "/cache/bc/model_100/checkpoint_0100.pt"
+    )
+    get_checkpoint_input_model(task, "checkpoint_0100")
+    assert import_model.call_args.kwargs["weights_url"].endswith("checkpoint_0100.pt")
+
+
 def test_checkpoint_is_downloaded_from_its_model():
     task = _current_task()
 
