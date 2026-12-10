@@ -5,7 +5,7 @@ import pytest
 import yaml
 
 from aegis_gym.config import ConfigManager as cm
-from aegis_gym.config.types.env import RIGID_CONTACT_KEYS, validate_rigid_contact
+from aegis_gym.config.types.sim import RIGID_CONTACT_KEYS, validate_rigid_contact
 
 # set by `GenesisScene._setup_create_scene` itself, overriding them would break the scene
 _SCENE_MANAGED_KEYS = (
@@ -29,20 +29,20 @@ def reset_config():
     cm._global_cfg = None
 
 
-def _setup_with_file(tmp_path, env: dict) -> None:
+def _setup_with_file(tmp_path, sim: dict) -> None:
     path = tmp_path / "cfg.yaml"
-    path.write_text(yaml.safe_dump({"env": env}))
+    path.write_text(yaml.safe_dump({"sim": sim}))
     cm.setup_config(argv=["", "-c", str(path)])
 
 
 def test_default_keeps_genesis_defaults():
     cm.setup_config(argv=[""])
-    assert cm.get_config().env_cfg.rigid_contact is None
+    assert cm.get_config().sim_cfg.rigid_contact is None
 
 
 def test_config_file_overrides_are_applied(tmp_path):
     _setup_with_file(tmp_path, {"rigid_contact": _SAMPLE})
-    assert cm.get_config().env_cfg.rigid_contact == _SAMPLE
+    assert cm.get_config().sim_cfg.rigid_contact == _SAMPLE
 
 
 def test_unknown_key_raises(tmp_path):
@@ -102,9 +102,10 @@ def test_scene_passes_the_overrides_to_genesis(monkeypatch):
         1,
     )
     scene._preview_enabled, scene._preview_envs_idx = False, [0]
-    env_cfg = SimpleNamespace(use_rasterizer=True, rigid_contact=_SAMPLE)
+    env_cfg = SimpleNamespace(use_rasterizer=True)
+    sim_cfg = SimpleNamespace(rigid_contact=_SAMPLE)
 
-    scene._setup_create_scene(env_cfg, show_viewer=False)
+    scene._setup_create_scene(env_cfg, sim_cfg, show_viewer=False)
 
     opts = captured["rigid_options"]
     for key, value in _SAMPLE.items():
@@ -132,7 +133,9 @@ def test_scene_without_overrides_matches_genesis_defaults(monkeypatch):
     scene._preview_enabled, scene._preview_envs_idx = False, [0]
 
     scene._setup_create_scene(
-        SimpleNamespace(use_rasterizer=True, rigid_contact=None), show_viewer=False
+        SimpleNamespace(use_rasterizer=True),
+        SimpleNamespace(rigid_contact=None),
+        show_viewer=False,
     )
 
     opts, defaults = captured["rigid_options"], gs.options.RigidOptions.model_fields

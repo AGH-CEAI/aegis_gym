@@ -18,15 +18,16 @@ from .types import (
     LoggerCfg,
     RLCfg,
     RobotCfg,
+    SimCfg,
 )
 
 
 class ConfigManager:
     _global_cfg: ExpConfig | None = None
     # sections defining the trained policy and its environment
-    SOURCE_TASK_SECTIONS = ("env", "rl", "bc", "robot")
+    SOURCE_TASK_SECTIONS = ("env", "sim", "rl", "bc", "robot")
     # sections of the RL teacher, the BC section belongs to the current run
-    SOURCE_TASK_TEACHER_SECTIONS = ("env", "rl", "robot")
+    SOURCE_TASK_TEACHER_SECTIONS = ("env", "sim", "rl", "robot")
     # env entries of the current run, kept over the ones of the source task
     _SOURCE_TASK_ENV_RUNTIME_KEYS = (
         "num_envs",
@@ -123,6 +124,7 @@ class ConfigManager:
             rl_cfg=RLCfg.from_dict(cfg_dict.get("rl", None)),
             bc_cfg=BCCfg.from_dict(cfg_dict.get("bc", None)),
             env_cfg=EnvCfg.from_dict(cfg_dict.get("env", None)),
+            sim_cfg=SimCfg.from_dict(cfg_dict.get("sim", None)),
             robot_cfg=RobotCfg.from_dict(cfg_dict.get("robot", None)),
             dr_cfg=DomainRandomizationCfg.from_dict(cfg_dict.get("dr", None)),
             debug_cfg=DebugCfg.from_dict(cfg_dict.get("debug", None)),
@@ -164,6 +166,7 @@ class ConfigManager:
             "rl": Path(__file__).parent / Path("defaults/rl.yaml"),
             "bc": Path(__file__).parent / Path("defaults/bc.yaml"),
             "env": Path(__file__).parent / Path("defaults/env.yaml"),
+            "sim": Path(__file__).parent / Path("defaults/sim.yaml"),
             "robot": Path(__file__).parent / Path("defaults/robot.yaml"),
             "dr": Path(__file__).parent / Path("defaults/domain_randomization.yaml"),
             "debug": Path(__file__).parent / Path("defaults/debug.yaml"),

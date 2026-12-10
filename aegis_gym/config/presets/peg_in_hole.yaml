@@ -67,9 +67,6 @@ env:
   episode_length_s: 10.0
   num_obs: 19
   num_actions: 4
-  rigid_contact:
-    box_box_detection: True
-    noslip_iterations: 5
   action_max_linear_speed: 0.02  # m/s
   action_max_angular_speed: 0.25  # rad/s
   env_specific_dict:
@@ -78,6 +75,11 @@ env:
     observe_force: True
     observe_reference: True
     terminate_on_success: True
+
+sim:
+  rigid_contact:
+    box_box_detection: True
+    noslip_iterations: 5
 
 dr:
   enabled: True
