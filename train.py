@@ -39,6 +39,9 @@ def init_clearml_task(
     return Task.init(
         project_name=f"{project_name}_{algorithm!s}-{control!s}",
         task_name=f"{exp_name}_{algorithm!s}",
+        # the checkpoints are the output models of the ClearML log writer, the binding would
+        # register every `torch.save()` once more (and every `torch.load()` as an input model)
+        auto_connect_frameworks={"pytorch": False},
         reuse_last_task_id=False,
     )
 
@@ -87,6 +90,8 @@ def main():
 
     logger.info("Proceeding training")
     train_runner(env=env, cfg=cfg)
+    # the checkpoints are uploaded in the background
+    task.flush(wait_for_uploads=True)
     logger.info(f"ClearML task: {task.get_output_log_web_page()}")
 
 

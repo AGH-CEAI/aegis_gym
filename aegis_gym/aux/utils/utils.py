@@ -14,7 +14,11 @@ from aegis_gym.config.types import Algorithm, Checkpoint, ExpConfig
 from aegis_gym.envs import BaseEnv
 from aegis_gym.runners import BehaviorCloningRunner, OnPolicyRunner
 
-from .clearml_models import checkpoint_input_model
+from .clearml_models import (
+    checkpoint_input_model,
+    get_clearml_checkpoint,
+    list_clearml_checkpoints,
+)
 
 _LOGGER_NAME = "PolicyLoader"
 
@@ -171,9 +175,10 @@ def get_clearml_model_weights(clearml_model_id: str) -> Path:
     """
     Return the local path of the ClearML model weights.
 
-    The models auto-logged on `torch.save()` keep the `file://` URL of the training
-    machine (e.g. in `/tmp`), only the task artifacts are uploaded. If that local file
-    no longer exists, the source task's artifact with the same file name is downloaded.
+    The checkpoint models of the older runs, registered by the `torch.save()` binding, may keep
+    the `file://` URL of the training machine (e.g. in `/tmp`), their tasks uploaded the
+    checkpoints as the artifacts. If that local file doesn't exist, the source task's artifact
+    with the same file name is downloaded.
     """
     logger = get_logger(_LOGGER_NAME)
     clearml_model = Model(model_id=clearml_model_id)
@@ -207,44 +212,26 @@ def get_latest_clearml_checkpoint(
     clearml_task_id: str, clearml_artifact_name: str
 ) -> str:
     """
-    List all artifacts matching a prefix pattern (e.g. 'model_100',
-    'model_checkpoint_200') and return the local path of the most recent one.
+    The local path of the task's latest `<clearml_artifact_name>_<N>` checkpoint (e.g.
+    'model_100'), see `list_clearml_checkpoints()`.
     """
     logger = get_logger(_LOGGER_NAME)
     logger.info(
         f"Loading the latest checkpoint from ClearML task ID: {clearml_task_id}"
     )
     task = Task.get_task(task_id=clearml_task_id)
-
-    # Filter artifacts whose name matches the pattern: prefix_<number>
-    pattern = re.compile(rf"^{re.escape(clearml_artifact_name)}_(\d+)$")
-
-    matched = []
-    for name in task.artifacts:
-        m = pattern.match(name)
-        if m:
-            iteration = int(m.group(1))
-            matched.append((iteration, name))
-
+    matched = list_clearml_checkpoints(task, prefix=clearml_artifact_name)
     if not matched:
         raise FileNotFoundError(
-            f"No artifacts matching '{clearml_artifact_name}_<N>' found in task {clearml_task_id}. "
-            f"Available artifacts: {list(task.artifacts.keys())}"
+            f"No checkpoints '{clearml_artifact_name}_<N>' found in task {clearml_task_id}."
         )
 
-    # Pick the one with the highest iteration number
-    matched.sort(key=lambda x: x[0])
     for iteration, name in matched:
         logger.info(f"Found checkpoint: {name} (iter {iteration})")
 
     latest_iter, latest_name = matched[-1]
     logger.info(f"Selecting latest: {latest_name} (iter {latest_iter})")
-
-    local_path = task.artifacts[latest_name].get_local_copy()
-    if local_path is None:
-        raise FileNotFoundError(f"Failed to download artifact '{latest_name}'")
-
-    return local_path
+    return str(get_clearml_checkpoint(task, latest_name))
 
 
 def resolve_latest_local_checkpoint(log_dir: Path, r_pattern: str) -> Path:
@@ -282,26 +269,17 @@ def get_bc_checkpoints(
             f"Loading all BC checkpoints from ClearML task ID: {clearml_task_id}"
         )
         task = Task.get_task(task_id=clearml_task_id)
-        pattern = re.compile(rf"^{re.escape(clearml_artifact_name)}_(\d+)$")
-
-        matched: set[Checkpoint] = set()
-        for name in task.artifacts:
-            m = pattern.match(name)
-            if not m:
-                continue
-            chk_iter = int(m.group(1))
-            local_path = task.artifacts[name].get_local_copy()
-            if local_path is None:
-                raise FileNotFoundError(f"Failed to download artifact '{name}'")
-            matched.add(Checkpoint(chk_iter, Path(local_path)))
-
-        if not matched:
+        results = [
+            Checkpoint(chk_iter, get_clearml_checkpoint(task, name))
+            for chk_iter, name in list_clearml_checkpoints(
+                task, prefix=clearml_artifact_name
+            )
+        ]
+        if not results:
             raise FileNotFoundError(
-                f"No artifacts matching '{clearml_artifact_name}_<N>' found in task {clearml_task_id} "
-                f"Available artifacts: {list(task.artifacts.keys())}"
+                f"No checkpoints '{clearml_artifact_name}_<N>' found in task {clearml_task_id}"
             )
 
-        results = sorted(matched)
         for ckpt in results:
             logger.info(f"Found checkpoint: {ckpt.path.name} (iter {ckpt.step})")
         return results
