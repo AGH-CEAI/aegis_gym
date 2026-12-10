@@ -6,7 +6,7 @@ import pytest
 from clearml.backend_interface.task.models import ModelsList
 from clearml.binding.frameworks import WeightsFileHandler
 
-from aegis_gym.aux.utils import clearml_models
+from aegis_gym.aux.utils import checkpoint_prefix, clearml_models
 from aegis_gym.aux.utils.clearml_models import (
     checkpoint_input_model,
     connect_checkpoint_input_model,
@@ -18,6 +18,7 @@ from aegis_gym.aux.utils.clearml_models import (
     list_clearml_checkpoints,
     without_clearml_load_binding,
 )
+from aegis_gym.config.types import Algorithm
 
 _MODULE = "aegis_gym.aux.utils.clearml_models"
 
@@ -81,6 +82,21 @@ def _task_with_local_models() -> MagicMock:
 def test_checkpoints_are_listed_by_iteration(task):
     assert list_clearml_checkpoints(task) == [(100, "model_100"), (1000, "model_1000")]
     assert list_clearml_checkpoints(task, prefix="checkpoint") == []
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "file_name"),
+    [(Algorithm.RL, "model_1000.pt"), (Algorithm.BC, "checkpoint_1000.pt")],
+)
+def test_checkpoints_of_each_algorithm_are_listed(algorithm, file_name):
+    name = Path(file_name).stem  # the checkpoint file of `OnPolicyRunner` / `BCRunner`
+    task = _source_task(
+        artifacts={}, output_models={name: _model("m", f"https://files/{file_name}")}
+    )
+
+    assert list_clearml_checkpoints(task, checkpoint_prefix(algorithm)) == [
+        (1000, name)
+    ]
 
 
 def test_bc_checkpoints_are_listed_by_their_prefix():

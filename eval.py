@@ -10,6 +10,7 @@ from tqdm import tqdm
 
 from aegis_gym.aux.logging import get_logger, setup_logger
 from aegis_gym.aux.utils import (
+    checkpoint_prefix,
     get_clearml_checkpoint,
     has_clearml_checkpoint,
     list_clearml_checkpoints,
@@ -121,7 +122,8 @@ def get_source_task_id(args: LaunchArgs) -> str | None:
 
 def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     """
-    Records the policy preview of each `model_<N>` checkpoint of the `target` training task and
+    Records the policy preview of each `model_<N>` (BC: `checkpoint_<N>`) checkpoint of the
+    `target` training task and
     reports it to its Debug Samples (and the `policy_preview/*` scalars), at the iteration the
     training would have reported it at (see `preview_iteration()`).
     """
@@ -141,7 +143,7 @@ def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         raise RuntimeError("The policy preview isn't available for this environment.")
 
     load_checkpoint = make_checkpoint_loader(env=env, cfg=cfg)
-    checkpoints = list_clearml_checkpoints(target)
+    checkpoints = list_clearml_checkpoints(target, prefix=checkpoint_prefix(algorithm))
     logger.info(
         f"Previewing {len(checkpoints)} checkpoints of the task {target.id}: "
         + ", ".join(name for _, name in checkpoints)
@@ -203,7 +205,7 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     if evaluator is None:
         raise RuntimeError("The policy evaluation isn't available for this setup.")
 
-    prefix = "checkpoint" if is_bc else "model"
+    prefix = checkpoint_prefix(args.algorithm)
     checkpoints = list_clearml_checkpoints(target, prefix=prefix)
     named = {"last": checkpoints[-1][1]} if checkpoints else {}
     if has_clearml_checkpoint(target, "model_best"):

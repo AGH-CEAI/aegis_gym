@@ -23,6 +23,11 @@ from .clearml_models import (
 _LOGGER_NAME = "PolicyLoader"
 
 
+def checkpoint_prefix(algorithm: Algorithm) -> str:
+    """The `<prefix>` of the algorithm's `<prefix>_<N>` checkpoints, the files and the models."""
+    return "checkpoint" if algorithm == Algorithm.BC else "model"
+
+
 def load_policy(
     env: BaseEnv,
     cfg: ExpConfig,
@@ -41,7 +46,7 @@ def load_policy(
         "env": env,
         "cfg": cfg,
         "exp_name": args.experiment_name,
-        "clearml_artifact_name": "model",
+        "clearml_artifact_name": checkpoint_prefix(algorithm),
         "input_model_name": input_model_name or f"{algorithm!s}_policy",
     }
 
