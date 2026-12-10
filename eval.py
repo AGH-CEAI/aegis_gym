@@ -10,7 +10,10 @@ from tqdm import tqdm
 
 from aegis_gym.aux.logging import get_logger, setup_logger
 from aegis_gym.aux.utils import (
-    list_clearml_checkpoint_artifacts,
+    checkpoint_prefix,
+    get_clearml_checkpoint,
+    has_clearml_checkpoint,
+    list_clearml_checkpoints,
     load_policy,
     without_clearml_load_binding,
 )
@@ -119,7 +122,8 @@ def get_source_task_id(args: LaunchArgs) -> str | None:
 
 def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     """
-    Records the policy preview of each `model_<N>` checkpoint of the `target` training task and
+    Records the policy preview of each `model_<N>` (BC: `checkpoint_<N>`) checkpoint of the
+    `target` training task and
     reports it to its Debug Samples (and the `policy_preview/*` scalars), at the iteration the
     training would have reported it at (see `preview_iteration()`).
     """
@@ -139,16 +143,13 @@ def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         raise RuntimeError("The policy preview isn't available for this environment.")
 
     load_checkpoint = make_checkpoint_loader(env=env, cfg=cfg)
-    checkpoints = list_clearml_checkpoint_artifacts(target)
+    checkpoints = list_clearml_checkpoints(target, prefix=checkpoint_prefix(algorithm))
     logger.info(
         f"Previewing {len(checkpoints)} checkpoints of the task {target.id}: "
         + ", ".join(name for _, name in checkpoints)
     )
     for checkpoint_iter, name in checkpoints:
-        local_path = target.artifacts[name].get_local_copy()
-        if local_path is None:
-            raise FileNotFoundError(f"Failed to download the artifact '{name}'")
-        policy = load_checkpoint(Path(local_path))
+        policy = load_checkpoint(get_clearml_checkpoint(target, name))
         recorder.record(
             policy=policy, iteration=preview_iteration(algorithm, checkpoint_iter)
         )
@@ -204,17 +205,14 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     if evaluator is None:
         raise RuntimeError("The policy evaluation isn't available for this setup.")
 
-    prefix = "checkpoint" if is_bc else "model"
-    checkpoints = list_clearml_checkpoint_artifacts(
-        target, clearml_artifact_name=prefix
-    )
+    prefix = checkpoint_prefix(args.algorithm)
+    checkpoints = list_clearml_checkpoints(target, prefix=prefix)
     named = {"last": checkpoints[-1][1]} if checkpoints else {}
-    if "model_best" in target.artifacts:
+    if has_clearml_checkpoint(target, "model_best"):
         named["best"] = "model_best"
     if not named:
         raise FileNotFoundError(
-            f"The ClearML task {target.id} has no `model_best` or `{prefix}_<N>` checkpoints, "
-            f"available artifacts: {list(target.artifacts)}"
+            f"The ClearML task {target.id} has no `model_best` or `{prefix}_<N>` checkpoints."
         )
 
     load_checkpoint = make_checkpoint_runner_loader(env=env, cfg=cfg)
@@ -222,10 +220,7 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     # by iteration, so the best checkpoint being the last one is evaluated once
     to_evaluate: dict[int, tuple[Callable, list[str]]] = {}
     for kind, name in named.items():
-        local_path = target.artifacts[name].get_local_copy()
-        if local_path is None:
-            raise FileNotFoundError(f"Failed to download the artifact '{name}'")
-        policy, iteration = load_checkpoint(Path(local_path))
+        policy, iteration = load_checkpoint(get_clearml_checkpoint(target, name))
         logger.info(f"The {kind} checkpoint `{name}` is of the iteration {iteration}")
         # a copy, the runner's policy is replaced by the next checkpoint
         _, titles = to_evaluate.setdefault(iteration, (copy.deepcopy(policy), []))

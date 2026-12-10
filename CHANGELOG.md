@@ -23,10 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [PR-188](https://github.com/AGH-CEAI/aegis_gym/pull/188) - Added script for playing open loop replay from pre-recorded trajectory.
 
 ### Changed
+
+- [PR-195](https://github.com/AGH-CEAI/aegis_gym/pull/195) - The checkpoints are registered in ClearML only as the task's output models (`model_<N>`, `checkpoint_<N>`, `model_best`, the latter updated in place), uploaded to the task's output destination (the `default_output_uri`, otherwise the files server; also under the ClearML agent). They were stored twice: as a task artifact and as an output model of ClearML's PyTorch binding, now off. The loaders (`eval.py`, the policy preview, the BC teacher and the resume) read the output models and fall back to the artifacts of the older tasks.
+
 ### Deprecated
 ### Removed
 ### Fixed
 
+- [PR-195](https://github.com/AGH-CEAI/aegis_gym/pull/195) - `--resume --load-bc-task-id`, `eval.py --load-bc-task-id` and `--preview-checkpoints -a bc` find the BC checkpoints of the ClearML task (`checkpoint_<N>`, they looked for `model_<N>`).
 - [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - `eval.py` runs a BC student through `make_visual_bc_policy()` (its configured `state_obs`, was the TCP pose only, and a memory's state), without the autograd graph, and the loaded BC student is in the eval mode (the BatchNorm running statistics, was the acting batch's).
 
 ### Security

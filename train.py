@@ -8,6 +8,7 @@ from clearml import Task
 from aegis_gym.aux.logging import get_logger, setup_logger
 from aegis_gym.aux.utils import (
     checkpoint_input_model,
+    checkpoint_prefix,
     link_teacher_task,
     load_policy,
     resolve_checkpoint,
@@ -39,6 +40,7 @@ def init_clearml_task(
     return Task.init(
         project_name=f"{project_name}_{algorithm!s}-{control!s}",
         task_name=f"{exp_name}_{algorithm!s}",
+        auto_connect_frameworks={"pytorch": False},
         reuse_last_task_id=False,
     )
 
@@ -87,6 +89,7 @@ def main():
 
     logger.info("Proceeding training")
     train_runner(env=env, cfg=cfg)
+    task.flush(wait_for_uploads=True)
     logger.info(f"ClearML task: {task.get_output_log_web_page()}")
 
 
@@ -463,6 +466,7 @@ def resume_runner(
             log_dir=cfg.logger_cfg.local_log_dir,
             clearml_task_id=task_id,
             clearml_model_id=model_id,
+            clearml_artifact_name=checkpoint_prefix(algorithm),
             local_checkpoint_pattern=local_checkpoint_pattern,
         )
     except FileNotFoundError as e:
@@ -481,6 +485,7 @@ def resume_runner(
         name=f"{algorithm!s}_resumed_checkpoint",
         clearml_task_id=task_id,
         clearml_model_id=model_id,
+        clearml_artifact_name=checkpoint_prefix(algorithm),
     ):
         runner.load(ckpt)
     mark_task_as_resumed(
