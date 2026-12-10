@@ -5,6 +5,11 @@ from ..base_objects import BaseBox, BaseMesh, BaseURDF, ObjectProperties
 
 
 class _GenesisPoseMixin:
+    @property
+    def entity(self) -> "gs.engine.entities.RigidEntity":
+        """The Genesis entity, available after `create()`."""
+        return self._obj
+
     def get_pose(self, envs_idx: th.Tensor | int | None = None) -> th.Tensor:
         pos = self._obj.get_pos()
         quat = self._obj.get_quat()
@@ -18,6 +23,24 @@ class _GenesisPoseMixin:
     ) -> None:
         self._obj.set_pos(pos=pose[:, :3], envs_idx=envs_idx)
         self._obj.set_quat(quat=pose[:, 3:], envs_idx=envs_idx)
+
+    def set_friction(self, friction: th.Tensor | None, envs_idx: th.Tensor) -> None:
+        links = self._obj.links
+        material = th.tensor(
+            [
+                float(link.geoms[0].get_friction()) if link.n_geoms else 1.0
+                for link in links
+            ],
+            device=self.device,
+        )
+        n = len(envs_idx)
+        if friction is None:
+            ratio = th.ones(n, len(links), device=self.device)
+        else:
+            ratio = friction.to(self.device)[:, None] / material[None, :]
+        self._obj.set_friction_ratio(
+            ratio, links_idx_local=list(range(len(links))), envs_idx=envs_idx
+        )
 
 
 class GenesisBox(_GenesisPoseMixin, BaseBox):

@@ -18,6 +18,7 @@ from aegis_gym.config.types import (
     EnvCfg,
     ExpConfig,
     RobotCfg,
+    SimCfg,
 )
 from aegis_gym.envs.manipulator import BaseManipulator, GenesisManipulator
 from aegis_gym.envs.objects import (
@@ -119,7 +120,9 @@ class GenesisScene(BaseScene):
         self._preview_envs_idx = list(range(num_preview_envs))
 
     def _setup_scene(self, cfg: ExpConfig) -> None:
-        self.gs_scene = self._setup_create_scene(cfg.env_cfg, cfg.args.disable_headless)
+        self.gs_scene = self._setup_create_scene(
+            cfg.env_cfg, cfg.sim_cfg, cfg.args.disable_headless
+        )
         self._setup_create_plane(self.gs_scene)
         self._setup_create_table(self.gs_scene, True)
         if self.use_cameras:
@@ -130,12 +133,17 @@ class GenesisScene(BaseScene):
             )
             self._setup_create_lighting(self.gs_scene)
 
-    def _setup_create_scene(self, env_cfg: EnvCfg, show_viewer: bool) -> gs.Scene:
+    def _setup_create_scene(
+        self, env_cfg: EnvCfg, sim_cfg: SimCfg, show_viewer: bool
+    ) -> gs.Scene:
         renderer = (
             gs.options.renderers.BatchRenderer(use_rasterizer=env_cfg.use_rasterizer)
             if self.use_cameras
             else gs.options.renderers.Rasterizer()
         )
+        rigid_contact = sim_cfg.rigid_contact or {}
+        if rigid_contact:
+            get_logger("GenesisScene").info(f"RigidOptions overrides: {rigid_contact}")
         return gs.Scene(
             sim_options=gs.options.SimOptions(
                 dt=self.policy_dt,
@@ -148,6 +156,7 @@ class GenesisScene(BaseScene):
                 enable_joint_limit=True,
                 batch_dofs_info=True,  # Enables (n_evs, n_dofs) shape
                 batch_links_info=True,  # Enables (n_envs, n_links, ...) shapes
+                **rigid_contact,  # validated against RIGID_CONTACT_KEYS in SimCfg
             ),
             vis_options=gs.options.VisOptions(
                 rendered_envs_idx=(
@@ -393,6 +402,11 @@ class GenesisScene(BaseScene):
         self._entity_registry[self._global_entity_cnt] = obj
         self._global_entity_cnt += 1
         return obj
+
+    def attach_object_to_tcp(self, obj: BaseObject) -> None:
+        if not self._is_build:
+            raise RuntimeError("The objects can be attached only after `build()`.")
+        self.manipulator.attach_entity(obj.entity)
 
     def add_manipulator(self, cfg: RobotCfg) -> None:
         self.manipulator = GenesisManipulator(

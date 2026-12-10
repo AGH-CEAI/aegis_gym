@@ -187,6 +187,25 @@ def test_push_t_preset_config_is_applied():
     assert goal_rand["z_rot_range_deg"] == [-180.0, 180.0]
 
 
+def test_peg_in_hole_preset_config_is_applied():
+    preset = Path(__file__).parent.parent / "aegis_gym/config/presets/peg_in_hole.yaml"
+    cm.setup_config(argv=["", "--env", "peg_in_hole", "-c", str(preset)])
+    cfg = cm.get_config()
+
+    assert cfg.rl_cfg.obs_groups["critic"] == ["policy", "privileged"]
+    assert cfg.env_cfg.action_max_linear_speed == 0.02
+    assert cfg.env_cfg.episode_length_s == 10.0
+    env_dict = cfg.env_cfg.env_specific_dict
+    assert env_dict["active_slots"] == [2, 3]
+    # nominal assets, i.e. committed files, hold the tolerance family
+    assert env_dict["asset_overrides"] is None
+    assert cfg.sim_cfg.rigid_contact == {
+        "box_box_detection": True,
+        "noslip_iterations": 5,
+    }
+    _assert_robot_domain_randomization_enabled()
+
+
 def test_reacher_preset_config_is_applied():
     preset = Path(__file__).parent.parent / "aegis_gym/config/presets/reacher.yaml"
     cm.setup_config(argv=["", "--env", "reacher", "-c", str(preset)])
@@ -266,7 +285,8 @@ def _get_source_sections() -> dict:
     rl = defaults["rl"]
     rl["policy"]["actor"]["hidden_dims"] = [256, 256, 128]
     bc = {**defaults["bc"], "learning_rate": 0.123}
-    return {"env": env, "rl": rl, "bc": bc}
+    sim = {**defaults["sim"], "rigid_contact": {"noslip_iterations": 7}}
+    return {"env": env, "sim": sim, "rl": rl, "bc": bc}
 
 
 def test_source_task_config_is_applied(monkeypatch):
@@ -275,6 +295,7 @@ def test_source_task_config_is_applied(monkeypatch):
     cfg = cm.get_config()
 
     assert cfg.env_cfg.env_name == "push_t"
+    assert cfg.sim_cfg.rigid_contact == {"noslip_iterations": 7}
     assert cfg.rl_cfg.policy.actor.hidden_dims == [256, 256, 128]
     # runtime entries come from the current run
     assert cfg.env_cfg.num_envs == 10
