@@ -139,7 +139,7 @@ class PolicyEvaluator:
 
     @contextmanager
     def _forked_rng(self) -> Iterator[None]:
-        if not self.randomizes_domain:
+        if not self.augments_images:
             yield
             return
         device = self._base.device
@@ -156,23 +156,28 @@ class PolicyEvaluator:
                 np.random.set_state(np_state)
 
     def _reseed(self, *keys: int) -> None:
-        """Reseeds the torch and numpy RNGs from the domain randomization seed and the `keys`."""
-        if not self.randomizes_domain:
+        """Reseeds the torch and numpy RNGs from the domain/augmentation seed and the `keys`."""
+        if not self.augments_images:
             return
-        seed = self._dr_seed
+        seed = self._dr_seed if self._dr_seed is not None else 0
         for key in keys:
             seed = (seed * 1_000_003 + key + 1) % (1 << 62)
         th.manual_seed(seed)
         np.random.seed(seed % (1 << 32))
 
     def _randomize_wave_domain(self, wave: int) -> None:
-        if not self.randomizes_domain:
+        if not self.augments_images:
             return
         self._reseed(wave)
-        # through the wrappers: e.g. the `VisionAugEnvWrapper` redraws its augmentation too
-        self._env.apply_domain_randomization(
-            th.arange(self._base.num_envs, device=self._base.device)
-        )
+        if self.randomizes_domain:
+            # through the wrappers: e.g. the `VisionAugEnvWrapper` redraws its augmentation too
+            self._env.apply_domain_randomization(
+                th.arange(self._base.num_envs, device=self._base.device)
+            )
+        elif hasattr(self._env, "resample_augmentation"):
+            # image-only condition (e.g. `--eval-camera-blackout`) in the nominal domain: redraw
+            # wrapper augmentation per wave deterministically without randomizing scene physics
+            self._env.resample_augmentation()
 
     def _run_episodes(self, policy: InferencePolicy, desc: str) -> list[EpisodeRow]:
         base = self._base
@@ -228,7 +233,8 @@ class PolicyEvaluator:
                         )
                         pose_errors += th.stack(errors, dim=-1) * active.unsqueeze(-1)
                     self._reseed(wave, 2 * step + 2)
-                    obs, rewards, dones, extras = base.step(actions)
+                    step_env = self._env if self.augments_images else base
+                    obs, rewards, dones, extras = step_env.step(actions)
 
                     returns += rewards[:num] * active
                     lengths += active.long()

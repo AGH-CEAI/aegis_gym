@@ -32,10 +32,10 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         self._last_frames: dict[
             int, th.Tensor
         ] = {}  # per camera, for the `freeze` dropout
+        self._last_frames_valid: dict[int, th.Tensor] = {}
 
     def get_observations(self) -> TensorDict:
         obs = self.get_modality_observations()
-        obs = self._augment(obs)
         agent_obs = self._build_agent_observations(obs)
         return self._format_rslrl_observations(agent_obs)
 
@@ -105,20 +105,26 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         n = len(envs_idx)
         dev = self.device
 
-        def sample(max_val: float) -> th.Tensor:
-            active = th.rand(n, device=dev) < 0.5
-            return active.float() * (th.rand(n, device=dev) * max_val)
+        def sample_signed(max_val: float) -> th.Tensor:
+            active = (th.rand(n, device=dev) < 0.5).float()
+            return active * (th.rand(n, device=dev) * 2.0 - 1.0) * max_val
 
-        self._aug_profile["brightness_jitter"][envs_idx] = sample(
+        def sample_positive(max_val: float) -> th.Tensor:
+            active = (th.rand(n, device=dev) < 0.5).float()
+            return active * (th.rand(n, device=dev) * max_val)
+
+        self._aug_profile["brightness_jitter"][envs_idx] = sample_signed(
             self._cfg.brightness_jitter
         )
-        self._aug_profile["contrast_jitter"][envs_idx] = sample(
+        self._aug_profile["contrast_jitter"][envs_idx] = sample_signed(
             self._cfg.contrast_jitter
         )
-        self._aug_profile["gaussian_noise_std"][envs_idx] = sample(
+        self._aug_profile["gaussian_noise_std"][envs_idx] = sample_positive(
             self._cfg.gaussian_noise_std
         )
-        self._aug_profile["gamma_range"][envs_idx] = sample(self._cfg.gamma_range)
+        self._aug_profile["gamma_range"][envs_idx] = sample_signed(
+            self._cfg.gamma_range
+        )
         self._aug_profile["blur_active"][envs_idx] = (
             th.rand(n, device=dev) < self._cfg.blur_prob
         )
@@ -138,6 +144,8 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         for key, value in drawn.items():
             self._aug_profile[key][envs_idx] = value
         self._episode_steps[envs_idx] = 0
+        for valid in self._last_frames_valid.values():
+            valid[envs_idx] = False
 
     def _sample_cutouts(self, n: int) -> dict[str, th.Tensor]:
         """
@@ -146,7 +154,7 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         """
         cfg = self._cfg.cutout
         dev = self.device
-        H, W = self.image_resolution
+        W, H = self.image_resolution
         shape = (n, len(IMAGE_MODALITIES) if cfg.per_camera else 1, cfg.count)
         num_boxes = th.randint(1, cfg.count + 1, shape[:2] + (1,), device=dev)
         active = (th.rand(shape[:2] + (1,), device=dev) < cfg.prob) & (
@@ -319,10 +327,20 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         fill = self._cfg.camera_dropout.fill
         if fill == "freeze":
             last = self._last_frames.get(camera)
+            valid = self._last_frames_valid.get(camera)
             if last is None or last.shape != im.shape:
                 last = self._last_frames[camera] = im.clone()
-            last.copy_(th.where(dropped.view(-1, 1, 1, 1), last, im))
-            return last.clone()
+                valid = self._last_frames_valid[camera] = th.zeros(
+                    im.shape[0], dtype=th.bool, device=im.device
+                )
+            use_frozen = dropped & valid
+            last.copy_(th.where(use_frozen.view(-1, 1, 1, 1), last, im))
+            valid.logical_or_(~dropped)
+            return th.where(
+                use_frozen.view(-1, 1, 1, 1),
+                last,
+                th.where(dropped.view(-1, 1, 1, 1), th.zeros_like(im), im),
+            )
         if not dropped.any():
             return im
         if fill == "black":
@@ -348,44 +366,41 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         device = self.device
         prof = self._aug_profile
 
-        def sample_magnitude(key: str, shape: tuple) -> th.Tensor:
-            """Magnitude in [0, max_val]; sign is re-sampled each frame for variety."""
-            mag = (
-                prof[key].view(shape)
-                if prof
-                else th.rand(shape, device=device) * getattr(aug, key)
-            )
-            return mag * (th.rand(shape, device=device) * 2.0 - 1.0)
-
         def sample_signed(key: str, shape: tuple) -> th.Tensor:
-            """Already a signed delta in the profile (channel_jitter)."""
+            """Signed delta: fixed per episode when `per_episode_aug`, else per frame."""
             if prof:
                 return prof[key].view(shape)
             return (th.rand(shape, device=device) * 2.0 - 1.0) * getattr(aug, key)
 
+        def sample_positive(key: str, shape: tuple) -> th.Tensor:
+            """Non-negative magnitude: fixed per episode when `per_episode_aug`, else per frame."""
+            if prof:
+                return prof[key].view(shape)
+            return th.rand(shape, device=device) * getattr(aug, key)
+
         # -- Brightness --
-        b_delta = sample_magnitude("brightness_jitter", (N, 1, 1, 1))
+        b_delta = sample_signed("brightness_jitter", (N, 1, 1, 1))
         if b_delta.abs().any():
             im = im * (1.0 + b_delta)
 
-        # -- Per-channel jitter (signed delta, no re-sampling) --
+        # -- Per-channel jitter --
         ch_delta = sample_signed("channel_jitter", (N, C, 1, 1))
         if ch_delta.abs().any():
             im = im * (1.0 + ch_delta)
 
         # -- Contrast --
-        c_delta = sample_magnitude("contrast_jitter", (N, 1, 1, 1))
+        c_delta = sample_signed("contrast_jitter", (N, 1, 1, 1))
         if c_delta.abs().any():
             mean = im.mean(dim=(1, 2, 3), keepdim=True)
             im = (im - mean) * (1.0 + c_delta) + mean
 
-        # -- Gaussian noise (magnitude only, always additive) --
-        noise_std = sample_magnitude("gaussian_noise_std", (N, 1, 1, 1)).abs()
+        # -- Gaussian noise (magnitude fixed per episode, pixel noise drawn per frame) --
+        noise_std = sample_positive("gaussian_noise_std", (N, 1, 1, 1))
         if noise_std.any():
             im = im + th.randn_like(im) * noise_std
 
         # -- Gamma --
-        g_delta = sample_magnitude("gamma_range", (N, 1, 1, 1))
+        g_delta = sample_signed("gamma_range", (N, 1, 1, 1))
         if g_delta.abs().any():
             im = im.clamp(1e-6, 1.0).pow(1.0 + g_delta)
 
