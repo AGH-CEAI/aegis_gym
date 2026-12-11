@@ -232,21 +232,40 @@ def _stack_fusions(outs: list) -> Any:
         log_weights=(
             None if first.log_weights is None else cat([o.log_weights for o in outs])
         ),
+        expert_present=(
+            None
+            if first.expert_present is None
+            else cat([o.expert_present for o in outs])
+        ),
+        num_modality_experts=first.num_modality_experts,
     )
 
 
-def _observation_posterior(out: Any, num_modalities: int) -> Any:
-    """The (g)PoE of the `num_modalities` modality experts of a `FusionOutput` alone (its gate weights renormalized)."""
+def _observation_posterior(
+    out: Any, num_modalities: int, include_static_prior: bool = False
+) -> Any:
+    """
+    The (g)PoE of the observation experts of a `FusionOutput` alone (excluding extra experts such
+    as the dynamics prior; keeping the static N(0, I) prior expert when `include_static_prior`).
+    """
     from enc_mem_dec.multimodal import Gaussian, product_of_experts
 
+    def _select(tensor: th.Tensor, dim: int) -> th.Tensor:
+        mods = tensor.narrow(dim, 0, num_modalities)
+        if not include_static_prior:
+            return mods
+        prior = tensor.narrow(dim, tensor.shape[dim] - 1, 1)
+        return th.cat([mods, prior], dim=dim)
+
     experts = Gaussian(
-        out.experts.mean[..., :num_modalities, :],
-        out.experts.log_var[..., :num_modalities, :],
+        _select(out.experts.mean, -2),
+        _select(out.experts.log_var, -2),
     )
-    log_weights = None
     if out.log_weights is not None:
-        log_weights = th.log_softmax(out.log_weights[..., :num_modalities, :], dim=-2)
-    return product_of_experts(experts, log_weights)
+        log_weights = th.log_softmax(_select(out.log_weights, -2), dim=-2)
+        return product_of_experts(experts, log_weights)
+    present = None if out.expert_present is None else _select(out.expert_present, -1)
+    return product_of_experts(experts, None, present=present)
 
 
 class ResetLastLayerTarget(StrEnum):
@@ -797,10 +816,13 @@ class Policy(nn.Module):
         `last_latent` (`prior_input` "sample"), or `prior_transition`'s from the carried joint mean and log
         variance ("moments"). Returns the features; `_last_carry` is what the next step carries.
         """
+        keep = has_last.unsqueeze(-1)
+        prior_latent = th.where(keep, last_latent, th.zeros_like(last_latent))
+        prior_action = th.where(keep, last_action, th.zeros_like(last_action))
         if self.prior_transition is not None:
-            prior = self.prior_transition(last_latent, last_action)
+            prior = self.prior_transition(prior_latent, prior_action)
         else:
-            prior = self.dynamics.predict_joint(last_latent, last_action)
+            prior = self.dynamics.predict_joint(prior_latent, prior_action)
         out = self.multimodal.fuse(
             encoded,
             present=(present or {}) | {DYNAMICS_EXPERT: has_last},
@@ -884,7 +906,9 @@ class Policy(nn.Module):
         if self.has_prior_expert:
             # the target is the posterior of the observations alone (the paper's q(z | x)): with the prior
             # expert in it, the KL is minimized by ignoring the observations (a posterior collapse)
-            joint = _observation_posterior(out, M)
+            joint = _observation_posterior(
+                out, M, include_static_prior=self._cfg.multimodal.prior_expert
+            )
         joint_mean = joint.mean.reshape(num_steps, batch_size, -1)
         joint_log_var = joint.log_var.reshape(num_steps, batch_size, -1)
         latent = out.latent.reshape(num_steps, batch_size, -1)
@@ -894,6 +918,7 @@ class Policy(nn.Module):
             else mean
         )
         expert_valid = None
+        reward_expert_valid = None
         if getattr(self, "_last_presence", None):
             present = th.stack(
                 [
@@ -905,8 +930,12 @@ class Policy(nn.Module):
                 dim=-1,
             ).reshape(num_steps, batch_size, M)
             expert_valid = present[:-1] & present[1:]
+            reward_expert_valid = present[:-1]
         from enc_mem_dec.multimodal import Gaussian
 
+        use_prior_kl = self.prior_transition is not None and bool(
+            getattr(self, "_chunk_priors", None)
+        )
         losses = self.dynamics.losses(
             expert_latents=expert_latents[:-1],
             joint_latent=latent[:-1],
@@ -916,8 +945,10 @@ class Policy(nn.Module):
             reward=rewards[:-1] if self.dynamics.rewards is not None else None,
             valid=~episode_starts[1:],
             expert_valid=expert_valid,
+            reward_expert_valid=reward_expert_valid,
+            include_joint_dynamics=not use_prior_kl,
         )
-        if self.prior_transition is not None and getattr(self, "_chunk_priors", None):
+        if use_prior_kl:
             losses["dynamics_kl"] = losses["dynamics_kl"] + self._prior_kl(
                 Gaussian(joint_mean, joint_log_var)
             )
@@ -982,6 +1013,10 @@ class Policy(nn.Module):
         log_precision = -out.experts.log_var.detach()
         if out.log_weights is not None:
             log_precision = log_precision + out.log_weights.detach()
+        elif out.expert_present is not None:
+            log_precision = log_precision.masked_fill(
+                ~out.expert_present.detach().unsqueeze(-1), float("-inf")
+            )
         shares = th.softmax(log_precision, dim=-2).flatten(0, -3).mean(dim=(0, -1))
         stats = {f"share_{n}": v.item() for n, v in zip(names, shares)}
         if out.weights is not None:

@@ -465,7 +465,9 @@ def test_a_transition_into_an_episode_start_is_not_counted():
     policy.sequence(rgb, state, starts, burn_in=0)
     losses = policy.world_model_losses(th.rand(2, 3, 2), th.rand(2, 3), starts)
 
-    assert losses["dynamics_kl"].item() == 0.0 and losses["reward_nll"].item() == 0.0
+    # Cross-episode transition is masked out of dynamics_kl, while the terminal step's reward is kept.
+    assert losses["dynamics_kl"].item() == 0.0
+    assert losses["reward_nll"].item() != 0.0
 
 
 def test_the_world_model_needs_experts_and_a_memory():
@@ -522,20 +524,99 @@ def test_the_prior_step_loop_matches_the_sequence():
     rgb, state = th.rand(5, 2, 9, 16, 16), th.rand(5, 2, 9)
     starts = th.zeros(5, 2, dtype=th.bool)
     starts[0] = True
+    starts[3, 1] = True
 
     with th.no_grad():
-        actions = policy.sequence(
-            rgb, state, starts, burn_in=0, executed_actions=th.zeros(5, 2, 2)
-        )
         memory = policy.initial_memory_state(2)
         stepped = []
         for t in range(5):
             action, memory = policy.step(rgb[t], state[t], memory, starts[t])
             stepped.append(action)
+        executed = th.stack(stepped).clamp(-1.0, 1.0)
+        actions = policy.sequence(
+            rgb, state, starts, burn_in=0, executed_actions=executed
+        )
 
-    # the steps feed their own (clamped) actions to the prior: equal with the zero executed actions
-    # only at the first two steps (the prior of step 1 uses the action of step 0)
-    assert th.allclose(actions[0], stepped[0], atol=1e-5)
+    assert th.allclose(actions, th.stack(stepped), atol=1e-5)
+
+
+def test_episode_start_does_not_leak_previous_episode_latent_to_prior():
+    policy = _prior_policy(prior_input="moments").train()
+    rgb, state = th.rand(3, 2, 9, 16, 16), th.rand(3, 2, 9, requires_grad=True)
+    starts = th.zeros(3, 2, dtype=th.bool)
+    starts[0] = True
+    starts[2] = True  # episode resets at step 2
+
+    actions = policy.sequence(
+        rgb, state, starts, burn_in=0, executed_actions=th.rand(3, 2, 2)
+    )
+    # Neither step 2's action nor its (masked) prior may differentiate back into steps 0..1
+    prior_step2, _ = policy._chunk_priors[2]
+    (actions[2].square().sum() + prior_step2.mean.square().sum()).backward()
+    assert th.count_nonzero(state.grad[:2]) == 0
+
+
+def test_poe_observation_posterior_and_fusion_stats_preserve_poe_contract():
+    from aegis_gym.runners.bc_policy import _observation_posterior
+
+    policy = Policy(
+        cfg_policy=_policy_cfg(
+            _multimodal(
+                "poe",
+                prior_expert=True,
+                dynamics=DYNAMICS | {"prior_expert": True},
+            ),
+            IDENTITY,
+        ),
+        action_dim=2,
+        state_obs_dim=9,
+        num_cameras=3,
+        image_height=16,
+        image_width=16,
+        device=CPU,
+        state_obs_dims=STATE_DIMS,
+    ).eval()
+    rgb, state = th.rand(3, 2, 9, 16, 16), th.rand(3, 2, 9)
+    starts = th.zeros(3, 2, dtype=th.bool)
+    starts[0] = True
+
+    with th.no_grad():
+        policy.sequence(
+            rgb, state, starts, burn_in=0, executed_actions=th.zeros(3, 2, 2)
+        )
+    out = policy.last_fusion
+    assert out.log_weights is None and out.weights is None
+
+    # fusion_stats must not emit bogus gPoE weight/entropy metrics for PoE
+    stats = policy.fusion_stats()
+    assert "share_camera_0" in stats and "share_dynamics" in stats
+    assert not any(k.startswith(("weight_", "dimfrac_", "dim_")) for k in stats)
+
+    # At step 0 dynamics is absent -> observation posterior with static prior matches full joint
+    M = len(policy.multimodal.encoders.names)
+    obs_post = _observation_posterior(out, M, include_static_prior=True)
+    assert th.allclose(obs_post.mean[:2], out.joint.mean[:2], atol=1e-5)
+    assert th.allclose(obs_post.log_var[:2], out.joint.log_var[:2], atol=1e-5)
+
+
+def test_moments_prior_does_not_double_count_joint_dynamics_kl():
+    policy = _prior_policy(prior_input="moments").train()
+    rgb, state = th.rand(4, 2, 9, 16, 16), th.rand(4, 2, 9)
+    starts = th.zeros(4, 2, dtype=th.bool)
+    starts[0] = True
+
+    policy.sequence(rgb, state, starts, burn_in=0, executed_actions=th.rand(4, 2, 2))
+    losses = policy.world_model_losses(th.rand(4, 2, 2), th.rand(4, 2), starts)
+    losses["dynamics_kl"].backward()
+
+    assert all(
+        p.grad is None or th.count_nonzero(p.grad) == 0
+        for p in policy.dynamics.transitions["joint"].parameters()
+    )
+    assert any(
+        p.grad is not None and th.count_nonzero(p.grad) > 0
+        for p in policy.prior_transition.parameters()
+    )
 
 
 def test_the_prior_expert_trains_with_the_world_model(tmp_path):
