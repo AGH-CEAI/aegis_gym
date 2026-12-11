@@ -88,6 +88,13 @@ class BehaviorCloningRunner(BasePolicyRunner):
         self._state_obs = self.cfg_train.policy.state_obs
         self._memory_cfg = self.cfg_train.policy.memory
         self._memory_state: MemoryState | None = None
+        if (
+            self.cfg_train.policy.action_rate_loss_weight > 0
+            and self._memory_cfg.type == "none"
+        ):
+            raise ValueError(
+                "`action_rate_loss_weight` needs the steps in time order: a memory (identity included)"
+            )
         get_logger("BCRunner").info(
             f"Student inputs {self._state_obs}, clipped teacher labels "
             f"{self._clip_teacher_actions}, image buffer {self.cfg_train.image_buffer_dtype}, "
@@ -318,6 +325,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
             )
             total_expert_kl = th.tensor(0.0, device=self.device)
             total_expert_kl_loss = th.tensor(0.0, device=self.device)
+            total_action_rate = 0.0
             world_model_sums: dict[str, float] = {}
             fusion_sums: dict[str, float] = {}
             num_batches = 0
@@ -434,6 +442,14 @@ class BehaviorCloningRunner(BasePolicyRunner):
                             world_model_sums.get(name, 0.0) + value.item()
                         )
 
+                action_rate_loss = th.tensor(0.0, device=self.device)
+                if self._policy.has_memory:
+                    total_action_rate += self._action_rate.item()
+                    action_rate_loss = (
+                        self.cfg_train.policy.action_rate_loss_weight
+                        * self._action_rate
+                    )
+
                 # Combined loss with weights
                 total_loss = (
                     action_loss
@@ -444,6 +460,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     + expert_kl_loss
                     + world_model_loss
                     + expert_pose_loss
+                    + action_rate_loss
                 )
 
                 # Backward pass
@@ -493,6 +510,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
             for name, value in world_model_sums.items():
                 bc_stats[f"world_model_{name}"] = value / num_batches
+
+            if self._policy.has_memory:
+                bc_stats["action_rate"] = total_action_rate / num_batches
 
             if self._policy.multimodal is not None and fusion_sums:
                 bc_stats["expert_kl"] = total_expert_kl.item() / num_batches
@@ -596,6 +616,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
             batch["rewards"][burn_in:],
             batch["episode_starts"][burn_in:],
         )
+        # the student's action change step to step within the chunks (not across an episode start)
+        keep = (~batch["episode_starts"][burn_in:][1:]).to(actions.dtype)
+        change = (actions[1:] - actions[:-1]).pow(2).sum(dim=-1)
+        self._action_rate = (change * keep).sum() / keep.sum().clamp(min=1.0)
         trained = {
             key: value[burn_in:].flatten(0, 1)
             for key, value in batch.items()

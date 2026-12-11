@@ -152,6 +152,10 @@ class PolicyBCCfg(BaseCfg):
     # from the action head's input, its BCE loss weighted by this (0: no head)
     contact_loss_weight: float = 0.0
     contact_hidden_dims: list[int] = field(default_factory=lambda: [128])
+    # the student's own action change between consecutive steps, E||a_t - a_t-1||^2 within the memory chunks
+    # (episode starts excluded), weighted into the BC loss (0: logged only) - against chattering actions;
+    # needs a memory (identity included) for the steps in time order
+    action_rate_loss_weight: float = 0.0
     multimodal: MultimodalCfg = field(default_factory=MultimodalCfg)
 
 
