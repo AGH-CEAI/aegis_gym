@@ -61,11 +61,15 @@ def test_the_eval_tee_colour_overrides_the_env_and_switches_off_its_randomizatio
     from eval import apply_eval_tee_color
 
     # the configs are frozen dataclasses: the DR one is real, the others aren't touched
+    orig_env_dict = {
+        "tee_color": [0.02, 0.02, 0.02],
+        "tee_render_color": [0.02, 0.02, 0.02],
+    }
     cfg = ExpConfig(
         logger_cfg=None,
         rl_cfg=None,
         bc_cfg=None,
-        env_cfg=SimpleNamespace(env_specific_dict={"tee_color": [0.02, 0.02, 0.02]}),
+        env_cfg=SimpleNamespace(env_specific_dict=orig_env_dict),
         robot_cfg=None,
         dr_cfg=DomainRandomizationCfg.from_dict({"object_color": {"enabled": True}}),
         debug_cfg=None,
@@ -74,5 +78,10 @@ def test_the_eval_tee_colour_overrides_the_env_and_switches_off_its_randomizatio
     evaluated, name = apply_eval_tee_color(cfg, "green")
     assert name == "green"
     assert evaluated.env_cfg.env_specific_dict["tee_color"] == [0.1, 0.6, 0.15]
+    # The render colour stays as in training (only a warning for a dark one)
+    assert evaluated.env_cfg.env_specific_dict["tee_render_color"] == [0.02, 0.02, 0.02]
+    # Original env_specific_dict is not mutated in-place (ProxyDictPreWrite safety)
+    assert orig_env_dict["tee_color"] == [0.02, 0.02, 0.02]
+    assert orig_env_dict["tee_render_color"] == [0.02, 0.02, 0.02]
     assert evaluated.dr_cfg.object_color.enabled is False
     assert evaluated.dr_cfg.image_aug == cfg.dr_cfg.image_aug

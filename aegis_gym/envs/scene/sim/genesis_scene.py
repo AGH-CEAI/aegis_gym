@@ -391,9 +391,29 @@ class GenesisScene(BaseScene):
         randomization draws others), keeping the shading of its `render_color` (neutral grey).
         """
         if nominal_color is not None:
+            if render_color is None:
+                raise ValueError(
+                    "enable_object_masks() with nominal_color requires render_color."
+                )
+            render_gray = float(np.mean(render_color))
+            if render_gray <= 0.0:
+                raise ValueError(
+                    f"render_color mean must be > 0 for recolouring, got {render_color}."
+                )
+            if render_gray < 0.1 and hasattr(self, "logger"):
+                self.logger.warning(
+                    f"render_color={render_color} is very dark (mean={render_gray:.3f}); "
+                    "recolouring amplifies 8-bit shading quantization. Use neutral grey (e.g. 0.5)."
+                )
             self._object_nominal_color = th.tensor(nominal_color, device=self.device)
             self._object_colors = self._object_nominal_color.repeat(self.num_envs, 1)
-            self._object_render_gray = float(np.mean(render_color))
+            self._object_render_gray = render_gray
+        if not self._cameras:
+            if hasattr(self, "logger"):
+                self.logger.warning(
+                    "enable_object_masks() called with no cameras configured; skipping masks."
+                )
+            return
         camera = next(iter(self._cameras.values()))
         # no public API maps the segmentation labels to the entities
         idxc_map = camera._batch_renderer._geom_retriever.seg_color_map.idxc_map

@@ -48,3 +48,25 @@ def test_only_the_given_envs_are_redrawn_and_disabled_keeps_the_nominal():
     assert th.equal(on._object_colors[:2], th.tensor([BLACK, BLACK]))
     assert th.equal(on._object_colors[2:], th.tensor(GREEN).repeat(NUM_ENVS - 2, 1))
     assert th.equal(off._object_colors, th.tensor(GREEN).repeat(NUM_ENVS, 1))
+
+
+def test_enable_object_masks_guards_missing_cameras_and_zero_render_color():
+    import pytest
+
+    scene = object.__new__(GenesisScene)
+    scene.device = th.device("cpu")
+    scene.num_envs = 4
+    scene._cameras = {}
+    scene._mask_labels = None
+
+    # No cameras configured: should not crash with StopIteration
+    scene.enable_object_masks(
+        entity_idx=0, nominal_color=GREEN, render_color=(0.5, 0.5, 0.5)
+    )
+    assert scene._mask_labels is None
+
+    # Zero render_color would divide by 0 in observe_camera -> rejected eagerly
+    with pytest.raises(ValueError, match="render_color"):
+        scene.enable_object_masks(
+            entity_idx=0, nominal_color=GREEN, render_color=(0.0, 0.0, 0.0)
+        )
