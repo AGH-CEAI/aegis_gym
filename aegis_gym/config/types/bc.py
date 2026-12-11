@@ -17,6 +17,11 @@ class CNNLayerCfg(BaseCfg):
 @dataclass(slots=True)
 class VisionEncoderCfg(BaseCfg):
     conv_layers: list[CNNLayerCfg]
+    # the normalization after each convolution: "batch" (BatchNorm2d, running statistics of the training
+    # images) or "group" (GroupNorm with `norm_groups` groups, per image: no statistics carried to the
+    # deployment, 1 group = Bartyzel RA-L 2024's image encoder)
+    norm: Literal["batch", "group"] = "batch"
+    norm_groups: int = 1
 
 
 @dataclass(slots=True)
