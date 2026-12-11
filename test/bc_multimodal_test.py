@@ -619,6 +619,27 @@ def test_the_moments_prior_carries_the_joint_mean_and_log_variance():
         _prior_policy(prior_input="latent")
 
 
+def test_the_action_rate_is_logged_and_its_loss_trains_with_a_memory(tmp_path):
+    runner = _training_runner(
+        tmp_path, "gpoe", 0.0, IDENTITY, policy={"action_rate_loss_weight": 1.0}
+    )
+    runner.learn(num_learning_iterations=2)
+
+    rates = runner.logger.scalars["BC/action_rate"]
+    assert len(rates) == 2 and all(math.isfinite(v) and v >= 0 for v in rates)
+
+
+def test_the_action_rate_loss_needs_a_memory(tmp_path):
+    with pytest.raises(ValueError, match="action_rate_loss_weight"):
+        _training_runner(
+            tmp_path,
+            "gpoe",
+            0.0,
+            {"type": "none"},
+            policy={"action_rate_loss_weight": 1.0},
+        )
+
+
 def test_the_moments_prior_trains_with_its_kl(tmp_path):
     runner = _training_runner(
         tmp_path,
