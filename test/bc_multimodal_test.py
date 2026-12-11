@@ -927,3 +927,54 @@ def test_collection_runs_in_eval_and_records_dagger_executed_action_in_prior_sta
     assert th.allclose(
         runner._memory_state.action, th.ones_like(runner._memory_state.action)
     )
+
+
+def test_expert_pose_loss_masks_dropped_modalities_and_logs_in_total(tmp_path):
+    runner = _training_runner(
+        tmp_path,
+        "gpoe",
+        0.01,
+        IDENTITY,
+        dynamics=DYNAMICS,
+        modality_dropout=0.0,
+        modality_dropout_override_names=["camera_1"],
+        modality_dropout_override_probs=[1.0],
+        policy={
+            "expert_pose_loss_weight": 1.0,
+            "expert_pose_modalities": ["camera_1", "camera_2"],
+            "action_rate_loss_weight": 0.5,
+        },
+    )
+    before = {k: v.clone() for k, v in runner._policy.state_dict().items()}
+    runner.learn(num_learning_iterations=1)
+    after = runner._policy.state_dict()
+
+    # camera_1 was dropped on 100% of samples -> its pose head must not change
+    assert all(
+        th.equal(before[k], after[k])
+        for k in before
+        if k.startswith("expert_pose_heads.camera_1.")
+    )
+    # camera_2 was present -> its pose head must update
+    assert any(
+        not th.equal(before[k], after[k])
+        for k in before
+        if k.startswith("expert_pose_heads.camera_2.")
+    )
+
+    scalars = runner.logger.scalars
+    assert "BC/expert_pose_err_cm_camera_1" not in scalars
+    assert len(scalars["BC/expert_pose_err_cm_camera_2"]) == 1
+    expected_total = sum(
+        scalars[k][0]
+        for k in (
+            "Loss/action",
+            "Loss/pose",
+            "Loss/recon",
+            "Loss/expert_pose",
+            "Loss/expert_kl",
+            "Loss/world_model",
+            "Loss/action_rate",
+        )
+    )
+    assert scalars["Loss/total"][0] == pytest.approx(expected_total, rel=1e-5)
