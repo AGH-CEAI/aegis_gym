@@ -978,3 +978,68 @@ def test_expert_pose_loss_masks_dropped_modalities_and_logs_in_total(tmp_path):
         )
     )
     assert scalars["Loss/total"][0] == pytest.approx(expected_total, rel=1e-5)
+
+
+def _cnn(norm: str, **kwargs) -> th.nn.Sequential:
+    from aegis_gym.config.types.bc import VisionEncoderCfg
+
+    layers = yaml.safe_load(DEFAULT_BC_CFG.read_text())["policy"]["vision_encoder"]
+    cfg = VisionEncoderCfg.from_dict(layers | {"norm": norm} | kwargs)
+    return Policy._build_cnn(cfg)
+
+
+def test_the_vision_encoder_norm_is_batch_by_default_or_group():
+    batch = _cnn("batch")
+    group = _cnn("group", norm_groups=4)
+
+    assert any(isinstance(m, th.nn.BatchNorm2d) for m in batch)
+    assert not any(isinstance(m, th.nn.BatchNorm2d) for m in group)
+    assert all(m.num_groups == 4 for m in group if isinstance(m, th.nn.GroupNorm))
+    # the same layer indices: a checkpoint maps to either variant by its parameter names
+    assert [type(m) for m in batch][::3] == [type(m) for m in group][::3]
+
+
+def test_the_group_norm_encodes_each_image_on_its_own_in_training():
+    th.manual_seed(0)
+    cnn = _cnn("group").train()
+    images = th.rand(4, 3, 16, 16)
+
+    alone = cnn(images[:1])
+    in_batch = cnn(images)[:1]
+
+    assert th.allclose(alone, in_batch, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "norm, kwargs",
+    [("layer", {}), ("group", {"norm_groups": 3})],
+    ids=["unknown", "groups"],
+)
+def test_a_wrong_vision_encoder_norm_is_rejected(norm, kwargs):
+    with pytest.raises(ValueError):
+        _cnn(norm, **kwargs)
+
+
+def test_a_multimodal_student_with_group_norm_cameras_trains_and_acts():
+    data = yaml.safe_load(DEFAULT_BC_CFG.read_text())["policy"]["vision_encoder"]
+    cfg = _policy_cfg(_multimodal("gpoe"), vision_encoder=data | {"norm": "group"})
+    th.manual_seed(0)
+    policy = Policy(
+        cfg_policy=cfg,
+        action_dim=2,
+        state_obs_dim=9,
+        num_cameras=3,
+        image_height=16,
+        image_width=16,
+        device=CPU,
+        state_obs_dims=STATE_DIMS,
+    )
+    rgb, state = _inputs()
+
+    policy.train()(rgb, state).sum().backward()
+    with th.no_grad():
+        actions = policy.eval()(rgb, state)
+
+    assert actions.shape == (4, 2)
+    assert not any(isinstance(m, th.nn.BatchNorm2d) for m in policy.modules())
+    assert any(isinstance(m, th.nn.GroupNorm) for m in policy.modules())

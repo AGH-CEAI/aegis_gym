@@ -1214,7 +1214,17 @@ class Policy(nn.Module):
                     padding=c.padding,
                 )
             )
-            layers.append(nn.BatchNorm2d(c.out_channels))
+            match cfg.norm:
+                case "batch":
+                    layers.append(nn.BatchNorm2d(c.out_channels))
+                case "group":
+                    if c.out_channels % cfg.norm_groups:
+                        raise ValueError(
+                            f"norm_groups {cfg.norm_groups} doesn't divide {c.out_channels} channels"
+                        )
+                    layers.append(nn.GroupNorm(cfg.norm_groups, c.out_channels))
+                case _:
+                    raise ValueError(f"Unknown vision encoder norm: {cfg.norm}")
             layers.append(nn.ReLU())
         return nn.Sequential(*layers)
 

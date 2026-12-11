@@ -46,6 +46,9 @@ policy:
   fusion_type: "linear"  # linear, attention_vector, attention_spatial
   use_pose_head: True
   vision_encoder:
+      # after each convolution: "batch" (BatchNorm2d) or "group" (GroupNorm, `norm_groups` groups, per image)
+      norm: "batch"
+      norm_groups: 1
       conv_layers:
         0:
           in_channels: 3
@@ -66,6 +69,8 @@ policy:
           stride: 2
           padding: 1
   vision_encoder_spatial:
+    norm: "batch"  # batch, group (as vision_encoder)
+    norm_groups: 1
     conv_layers:
       0:
         in_channels: 3
