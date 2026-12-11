@@ -189,15 +189,32 @@ def parse_tee_color(spec: str) -> tuple[str, tuple[float, float, float]]:
 def apply_eval_tee_color(cfg: ExpConfig, spec: str) -> tuple[ExpConfig, str]:
     """Renders the tee in `spec`'s colour in every episode (before the env is created): the config
     to create the env from and the colour's name."""
+    from types import SimpleNamespace
+
     name, rgb = parse_tee_color(spec)
-    env_dict = cfg.env_cfg.env_specific_dict
-    if "tee_color" not in env_dict:
+    orig_env_dict = cfg.env_cfg.env_specific_dict
+    if "tee_color" not in orig_env_dict:
         raise ValueError("--eval-tee-color needs an env with `tee_color` (push_t)")
+    env_dict = dict(orig_env_dict)
     env_dict["tee_color"] = list(rgb)
+    render_color = env_dict.get("tee_render_color")
+    if render_color is not None and (sum(render_color) / len(render_color)) < 0.1:
+        # not changed here: the training rendered with the same colour, a change would shift the
+        # evaluated image distribution; the recolouring amplifies the 8-bit shading of a dark render
+        get_logger("Eval").warning(
+            f"tee_render_color={list(render_color)} is very dark: the --eval-tee-color recolouring "
+            "amplifies its 8-bit shading quantization (train with a neutral grey, e.g. 0.5)."
+        )
+    if dataclasses.is_dataclass(cfg.env_cfg):
+        env_cfg = dataclasses.replace(cfg.env_cfg, env_specific_dict=env_dict)
+    else:
+        env_cfg = SimpleNamespace(
+            **(vars(cfg.env_cfg) | {"env_specific_dict": env_dict})
+        )
     # the domain randomization would otherwise recolour the tee per episode
     object_color = dataclasses.replace(cfg.dr_cfg.object_color, enabled=False)
     dr_cfg = dataclasses.replace(cfg.dr_cfg, object_color=object_color)
-    return dataclasses.replace(cfg, dr_cfg=dr_cfg), name
+    return dataclasses.replace(cfg, env_cfg=env_cfg, dr_cfg=dr_cfg), name
 
 
 def get_eval_target_task(args: LaunchArgs) -> Task:
