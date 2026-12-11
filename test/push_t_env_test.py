@@ -126,6 +126,7 @@ def test_push_t_reset_reports_the_ended_episodes_metrics():
     env.manipulator = MagicMock()
     env.object = MagicMock()
     env.tcp_start_pose = th.zeros(NUM_ENVS, 7)
+    env._sample_tcp_start_poses = lambda tee_pose, seeded: th.zeros(len(tee_pose), 7)
     env.goal_rand_enabled = False
     env._is_domain_randomized = lambda: False
     env._get_random_tee_pose = lambda num_reset, seeds: th.zeros(num_reset, 7)
@@ -282,3 +283,48 @@ def test_push_t_tee_contact_is_a_column_of_the_robot_touching_the_tee():
     state = env.get_state_obs(["tee_contact"])
 
     assert state.tolist() == [[1.0], [0.0], [1.0]]
+
+
+def _tcp_start_env(prob: float) -> PushTEnv:
+    env = object.__new__(PushTEnv)
+    env._scene = _Scene()
+    env.device = th.device("cpu")
+    env.tcp_start_xy, env.tcp_height, env.tcp_quat = (
+        [0.2, 0.0],
+        0.05,
+        [0.0, 1.0, 0.0, 0.0],
+    )
+    env.tcp_start_rand_prob = prob
+    env.tcp_start_rand_x, env.tcp_start_rand_y = [0.38, 0.56], [-0.1, 0.1]
+    env.tcp_start_rand_min_tee_dist = 0.04
+    return env
+
+
+def _tees(num: int, x: float, y: float) -> th.Tensor:
+    tee = th.zeros(num, 7)
+    tee[:, 0], tee[:, 1], tee[:, 3] = x, y, 1.0  # yaw 0 (wxyz)
+    return tee
+
+
+def test_the_tcp_start_is_randomized_away_from_the_tee_in_training_only():
+    num = 2000
+    env = _tcp_start_env(prob=0.5)
+    far = env._sample_tcp_start_poses(_tees(num, 0.8, 0.3), seeded=False)
+    moved = (far[:, :2] != th.tensor([0.2, 0.0])).any(dim=-1)
+    assert 0.45 < moved.float().mean() < 0.55
+    assert far[moved, 0].min() >= 0.38 and far[moved, 0].max() <= 0.56
+    assert far[moved, 1].abs().max() <= 0.1
+    assert (far[:, 2:] == th.tensor([0.05, 0.0, 1.0, 0.0, 0.0])).all()
+
+    # a tee in the middle of the range: the starts on its footprint fall back to the default
+    near = env._sample_tcp_start_poses(_tees(num, 0.47, 0.0), seeded=False)
+    moved = (near[:, :2] != th.tensor([0.2, 0.0])).any(dim=-1)
+    dist = env._xy_to_tee_footprint_distance(near[:, :2], _tees(num, 0.47, 0.0))
+    assert moved.any() and (dist[moved] >= 0.04).all()
+
+    seeded = env._sample_tcp_start_poses(_tees(num, 0.8, 0.3), seeded=True)
+    assert (seeded[:, :2] == th.tensor([0.2, 0.0])).all()
+    off = _tcp_start_env(prob=0.0)._sample_tcp_start_poses(
+        _tees(4, 0.8, 0.3), seeded=False
+    )
+    assert (off[:, :2] == th.tensor([0.2, 0.0])).all()
