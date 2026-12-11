@@ -655,7 +655,7 @@ class Policy(nn.Module):
                 return_latents,
             )
         state = self.initial_memory_state(batch_size)
-        if burn_in > 0:
+        if burn_in > 0 and self._cfg.memory.type != "identity":
             with th.no_grad():
                 features = self._chunk_features(rgb_obs[:burn_in], state_obs[:burn_in])
                 _, state = self.memory.sequence(
@@ -679,7 +679,12 @@ class Policy(nn.Module):
     ) -> dict[str, th.Tensor] | None:
         """The training step's modality dropout: [batch_size] bool per modality, None when off."""
         cfg = self._cfg.multimodal
-        if cfg.modality_dropout <= 0.0 or not self.training or not th.is_grad_enabled():
+        if not self.training or not th.is_grad_enabled():
+            return None
+        has_dropout = cfg.modality_dropout > 0.0 or any(
+            p > 0.0 for p in cfg.modality_dropout_override_probs
+        )
+        if not has_dropout:
             return None
         names = self.multimodal.encoders.names
         droppable = [
@@ -687,6 +692,8 @@ class Policy(nn.Module):
             for n in names
             if not cfg.modality_dropout_names or n in cfg.modality_dropout_names
         ]
+        if not droppable:
+            return None
         overrides = dict(
             zip(
                 cfg.modality_dropout_override_names,
@@ -694,9 +701,10 @@ class Policy(nn.Module):
                 strict=True,
             )
         )
-        probs = th.tensor(
-            [overrides.get(n, cfg.modality_dropout) for n in droppable], device=device
-        )
+        probs_list = [overrides.get(n, cfg.modality_dropout) for n in droppable]
+        if not any(p > 0.0 for p in probs_list):
+            return None
+        probs = th.tensor(probs_list, device=device)
         present = th.rand(batch_size, len(droppable), device=device) >= probs
         if len(droppable) == len(names):
             # at least one modality stays: a random one of those all dropped
@@ -1095,13 +1103,27 @@ class Policy(nn.Module):
             )
         self._state_obs_dims = dict(state_obs_dims)
         vision_cfg = self._vision_cfg()
-        return build_multimodal(
+        multimodal = build_multimodal(
             self._cfg.multimodal,
             num_cameras=self.num_cameras,
             cnn_builder=lambda: self._build_cnn(vision_cfg),
             cnn_channels=vision_cfg.conv_layers[-1].out_channels,
             state_obs_dims=self._state_obs_dims,
         )
+        valid_names = set(multimodal.encoders.names)
+        for field_name, cfg_names in (
+            ("modality_dropout_names", self._cfg.multimodal.modality_dropout_names),
+            (
+                "modality_dropout_override_names",
+                self._cfg.multimodal.modality_dropout_override_names,
+            ),
+        ):
+            unknown = sorted(set(cfg_names) - valid_names)
+            if unknown:
+                raise ValueError(
+                    f"Unknown {field_name} {unknown}; available modalities: {multimodal.encoders.names}"
+                )
+        return multimodal
 
     def _build_vision_encoder(self) -> BaseVisionEncoder:
 

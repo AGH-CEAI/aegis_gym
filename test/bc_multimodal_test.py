@@ -819,3 +819,111 @@ def test_the_per_expert_pose_decoders_train_and_log_their_errors(tmp_path):
         if k.startswith("expert_pose_heads.camera_1")
     )
     assert len(runner.logger.scalars["BC/expert_pose_err_cm_camera_1"]) == 2
+
+
+def test_modality_dropout_overrides_work_when_base_dropout_is_zero_and_reject_unknown_names():
+    policy = Policy(
+        cfg_policy=_policy_cfg(
+            _multimodal(
+                "gpoe",
+                modality_dropout=0.0,
+                modality_dropout_override_names=["tcp_pose"],
+                modality_dropout_override_probs=[1.0],
+            ),
+            IDENTITY,
+        ),
+        action_dim=2,
+        state_obs_dim=9,
+        num_cameras=3,
+        image_height=16,
+        image_width=16,
+        device=CPU,
+        state_obs_dims=STATE_DIMS,
+    ).train()
+
+    present = policy._modality_presence(batch_size=4, device=CPU)
+    assert present is not None
+    assert not present["tcp_pose"].any()
+    assert present["camera_0"].all()
+
+    with pytest.raises(ValueError, match="modality_dropout_override_names"):
+        Policy(
+            cfg_policy=_policy_cfg(
+                _multimodal(
+                    "gpoe",
+                    modality_dropout_override_names=["cam_scene"],
+                    modality_dropout_override_probs=[0.5],
+                ),
+                IDENTITY,
+            ),
+            action_dim=2,
+            state_obs_dim=9,
+            num_cameras=3,
+            image_height=16,
+            image_width=16,
+            device=CPU,
+            state_obs_dims=STATE_DIMS,
+        )
+
+
+def test_identity_memory_skips_burn_in_without_prior_expert(tmp_path):
+    runner = _training_runner(tmp_path, "gpoe", 0.0, IDENTITY | {"burn_in": 4})
+    runner._collect_with_rl_teacher()
+    batches = list(runner._training_batches())
+    assert all(b["burn_in"] == 0 for b in batches)
+
+    policy = runner._policy.train()
+    calls = []
+    orig = policy._chunk_features
+
+    def spy(rgb, state):
+        calls.append(rgb.shape[0])
+        return orig(rgb, state)
+
+    policy._chunk_features = spy
+    out = policy.sequence(
+        th.rand(6, 2, 9, 16, 16),
+        th.rand(6, 2, 9),
+        th.zeros(6, 2, dtype=th.bool),
+        burn_in=2,
+    )
+    assert out.shape == (4, 2, 2)
+    assert calls == [4]  # burn_in=2 frames were not encoded
+
+
+def test_collection_runs_in_eval_and_records_dagger_executed_action_in_prior_state(
+    tmp_path,
+):
+    from aegis_gym.runners.bc_policy import PriorMemoryState
+
+    runner = _training_runner(
+        tmp_path,
+        "gpoe",
+        0.0,
+        IDENTITY,
+        dynamics=DYNAMICS | {"prior_expert": True},
+    )
+    runner._use_teacher_mixing = True
+    runner._clip_teacher_actions = True
+    runner._memory_state = None
+    # Force teacher takeover on every step (huge teacher action)
+    runner._teacher = lambda obs: th.full((runner.env.num_envs, 2), 10.0)
+
+    seen_training_flags = []
+    orig_step = runner._policy.step
+
+    def spy_step(*args, **kwargs):
+        seen_training_flags.append(runner._policy.training)
+        return orig_step(*args, **kwargs)
+
+    runner._policy.step = spy_step
+    runner._policy.train()
+    runner._collect_with_rl_teacher()
+
+    assert seen_training_flags and all(not f for f in seen_training_flags)
+    assert runner._policy.training  # restored after collection
+    assert isinstance(runner._memory_state, PriorMemoryState)
+    # Executed (clamped teacher) action [1.0, 1.0], not student action
+    assert th.allclose(
+        runner._memory_state.action, th.ones_like(runner._memory_state.action)
+    )

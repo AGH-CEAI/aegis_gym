@@ -31,6 +31,7 @@ from .bc_policy import (
     ExperienceBuffer,
     MemoryState,
     Policy,
+    PriorMemoryState,
     ResetLastLayerTarget,
     goal_planar_pose,
     latent_pose_errors,
@@ -587,11 +588,17 @@ class BehaviorCloningRunner(BasePolicyRunner):
             return self._buffer.get_batches(
                 self.cfg_train.num_mini_batches, self.cfg_train.num_epochs
             )
+        burn_in = (
+            0
+            if self._memory_cfg.type == "identity"
+            and not getattr(self._policy, "has_prior_expert", False)
+            else self._memory_cfg.burn_in
+        )
         return self._buffer.get_sequence_batches(
             num_mini_batches=self.cfg_train.num_mini_batches,
             num_epochs=self.cfg_train.num_epochs,
             sequence_length=self._memory_cfg.sequence_length,
-            burn_in=self._memory_cfg.burn_in,
+            burn_in=burn_in,
         )
 
     def _predict_chunk_actions(
@@ -725,76 +732,96 @@ class BehaviorCloningRunner(BasePolicyRunner):
             ),
             0.0,
         )
-        with th.inference_mode():
-            for _ in range(self._num_steps_per_env):
-                rgb_obs = get_obs_vis()
+        was_training = getattr(self._policy, "training", False)
+        if hasattr(self._policy, "eval"):
+            self._policy.eval()
+        try:
+            with th.inference_mode():
+                for _ in range(self._num_steps_per_env):
+                    rgb_obs = get_obs_vis()
 
-                teacher_action = self._teacher(obs).detach()
-                label = teacher_action
-                if self._clip_teacher_actions:
-                    label = teacher_action.clamp(-1.0, 1.0)
+                    teacher_action = self._teacher(obs).detach()
+                    label = teacher_action
+                    if self._clip_teacher_actions:
+                        label = teacher_action.clamp(-1.0, 1.0)
 
-                state = self.env.get_state_obs(self._state_obs)
-                object_pose = self.env.get_modality_observation(Modality.OBJECT_POSE)
-                episode_starts = _episode_starts(self.env, like=label)
-                self._buffer.add(
-                    rgb_obs,
-                    state,
-                    object_pose,
-                    label,
-                    episode_starts=episode_starts,
-                    # only the push_t env has a goal yaw; needed only by the decoder in the goal frame
-                    goal_poses=(
-                        goal_planar_pose(self.env)
-                        if self._decoder_in_goal_frame
-                        else None
-                    ),
-                    # only the push_t sim has the tee contact; needed only by the contact head
-                    contacts=(
-                        self.env.get_state_obs(["tee_contact"])[:, 0]
-                        if getattr(self._policy, "contact_head", None) is not None
-                        else None
-                    ),
-                )
-
-                student_action = self._student_step(
-                    rgb_obs.float(), state, episode_starts
-                )
-
-                action = student_action
-                if self._use_teacher_mixing:
-                    # Simple DAgger: the teacher takes over when the student deviates too much
-                    action_diff = th.norm(student_action - label, dim=-1)
-                    condition = (
-                        (action_diff < 1.0).unsqueeze(-1).expand_as(student_action)
+                    state = self.env.get_state_obs(self._state_obs)
+                    object_pose = self.env.get_modality_observation(
+                        Modality.OBJECT_POSE
                     )
-                    action = th.where(condition, student_action, label)
-                    sums["intervention"] += (action_diff >= 1.0).float().mean().item()
+                    episode_starts = _episode_starts(self.env, like=label)
+                    self._buffer.add(
+                        rgb_obs,
+                        state,
+                        object_pose,
+                        label,
+                        episode_starts=episode_starts,
+                        # only the push_t env has a goal yaw; needed only by the decoder in the goal frame
+                        goal_poses=(
+                            goal_planar_pose(self.env)
+                            if self._decoder_in_goal_frame
+                            else None
+                        ),
+                        # only the push_t sim has the tee contact; needed only by the contact head
+                        contacts=(
+                            self.env.get_state_obs(["tee_contact"])[:, 0]
+                            if getattr(self._policy, "contact_head", None) is not None
+                            else None
+                        ),
+                    )
 
-                # on the new states, unlike the action loss on the (trained on) buffer
-                sums["action_error"] += F.mse_loss(
-                    student_action, teacher_action
-                ).item()
-                # what the env executes of both: comparable with and without the clipping
-                sums["action_error_executed"] += F.mse_loss(
-                    student_action.clamp(-1.0, 1.0), teacher_action.clamp(-1.0, 1.0)
-                ).item()
-                # the env clamps the actions to [-1, 1]
-                sums["student_norm"] += (
-                    student_action.clamp(-1.0, 1.0).norm(dim=-1).mean().item()
-                )
-                sums["teacher_norm"] += (
-                    teacher_action.clamp(-1.0, 1.0).norm(dim=-1).mean().item()
-                )
-                sums["teacher_saturation"] += (
-                    (teacher_action.abs() > 1.0).float().mean().item()
-                )
+                    student_action = self._student_step(
+                        rgb_obs.float(), state, episode_starts
+                    )
 
-                next_obs, reward, done, extras = self.env.step(action)
-                # the env clamps the actions to [-1, 1]
-                self._buffer.set_last_transition(action.clamp(-1.0, 1.0), reward)
-                self.logger.process_env_step(rewards=reward, dones=done, extras=extras)
-                obs = next_obs
+                    action = student_action
+                    if self._use_teacher_mixing:
+                        # Simple DAgger: the teacher takes over when the student deviates too much
+                        action_diff = th.norm(student_action - label, dim=-1)
+                        condition = (
+                            (action_diff < 1.0).unsqueeze(-1).expand_as(student_action)
+                        )
+                        action = th.where(condition, student_action, label)
+                        sums["intervention"] += (
+                            (action_diff >= 1.0).float().mean().item()
+                        )
+                        if isinstance(
+                            getattr(self, "_memory_state", None), PriorMemoryState
+                        ):
+                            self._memory_state = self._memory_state._replace(
+                                action=action.detach().clamp(-1.0, 1.0)
+                            )
+
+                    # on the new states, unlike the action loss on the (trained on) buffer
+                    sums["action_error"] += F.mse_loss(
+                        student_action, teacher_action
+                    ).item()
+                    # what the env executes of both: comparable with and without the clipping
+                    sums["action_error_executed"] += F.mse_loss(
+                        student_action.clamp(-1.0, 1.0),
+                        teacher_action.clamp(-1.0, 1.0),
+                    ).item()
+                    # the env clamps the actions to [-1, 1]
+                    sums["student_norm"] += (
+                        student_action.clamp(-1.0, 1.0).norm(dim=-1).mean().item()
+                    )
+                    sums["teacher_norm"] += (
+                        teacher_action.clamp(-1.0, 1.0).norm(dim=-1).mean().item()
+                    )
+                    sums["teacher_saturation"] += (
+                        (teacher_action.abs() > 1.0).float().mean().item()
+                    )
+
+                    next_obs, reward, done, extras = self.env.step(action)
+                    # the env clamps the actions to [-1, 1]
+                    self._buffer.set_last_transition(action.clamp(-1.0, 1.0), reward)
+                    self.logger.process_env_step(
+                        rewards=reward, dones=done, extras=extras
+                    )
+                    obs = next_obs
+        finally:
+            if was_training and hasattr(self._policy, "train"):
+                self._policy.train()
 
         n = self._num_steps_per_env
         stats = {
