@@ -335,6 +335,24 @@ def test_modality_dropout_only_of_the_named_modalities():
     assert left_out[:, 0].all() and not left_out[:, 1:].any()
 
 
+def test_modality_dropout_overrides_the_probability_of_the_named_modalities():
+    policy = _policy(
+        "gpoe",
+        modality_dropout=0.1,
+        modality_dropout_override_names=["tcp_pose"],
+        modality_dropout_override_probs=[0.6],
+    ).train()
+    rgb, state = _inputs(2048)
+
+    policy(rgb, state)
+    left_out = (policy.last_fusion.weights == 0).all(dim=-1).float().mean(dim=0)
+    names = policy.multimodal.encoders.names
+
+    assert 0.55 < left_out[names.index("tcp_pose")] < 0.65
+    others = [left_out[i] for i, n in enumerate(names) if n != "tcp_pose"]
+    assert all(0.06 < p < 0.14 for p in others)
+
+
 def test_modality_dropout_is_the_same_on_all_the_steps_of_a_chunk():
     policy = _policy("gpoe", modality_dropout=0.5).train()
     rgb, state = th.rand(5, 32, 9, 16, 16), th.rand(5, 32, 9)
