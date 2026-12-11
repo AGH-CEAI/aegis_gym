@@ -94,6 +94,7 @@ policy:
   linear_fusion:
       fusion_output_dim: 512
       pool_size: 4
+      num_heads: null  # unused by the linear fusion
   attention_vector_fusion:
       fusion_output_dim: 512
       num_heads: 4
@@ -101,6 +102,7 @@ policy:
   attention_spatial_fusion:
       fusion_output_dim: 256
       num_heads: 4
+      pool_size: null  # unused by the spatial attention
   # null: the sum of the `state_obs` dimensions; a number is checked against it
   action_head_state_obs_dim: 7
   # the non-image inputs, the env's state terms ([] for none): tcp_pose (7), teacher_obs (the
@@ -134,6 +136,20 @@ policy:
   latent_pose_hidden_dims: [128]
   # the decoder's frame: "world" (absolute) or "goal" (the tee relative to the episode's goal)
   latent_pose_frame: world
+  # the decoder as a Gaussian (a mean and a log variance per output, Gaussian NLL) instead of the MSE
+  latent_pose_variational: False
+  # per-expert tee pose decoders (multimodal): an MLP per listed expert decodes the tee pose from its
+  # mean alone, the MSE weighted by this (0: none)
+  expert_pose_loss_weight: 0.0
+  expert_pose_modalities: ["camera_0", "camera_1", "camera_2"]
+  expert_pose_hidden_dims: [64]
+  # a head predicting the robot's contact with the tee (the env's privileged `tee_contact`), its BCE
+  # weighted by this (0: no head)
+  contact_loss_weight: 0.0
+  contact_hidden_dims: [128]
+  # the student's action change step to step within the memory chunks, weighted into the loss (0: logged
+  # only); needs a memory (identity included)
+  action_rate_loss_weight: 0.0
   # the enc_mem_dec multimodal fusion in place of the vision encoder + fusion + concatenated state_obs:
   # an encoder per camera and per state_obs entry, then "concat", "poe" or "gpoe"; "none": the path above
   multimodal:
@@ -149,6 +165,9 @@ policy:
     # training only: each modality left out with this probability per sample / chunk (at least one stays)
     modality_dropout: 0.0
     modality_dropout_names: []  # camera_<i>, state_obs entries; empty: all
+    # per-modality probabilities in place of `modality_dropout` for the listed names (same order)
+    modality_dropout_override_names: []
+    modality_dropout_override_probs: []
     # the MVDeepMDP latent world model (poe / gpoe + a memory): per expert + joint transitions and rewards
     dynamics:
       enabled: False
@@ -158,6 +177,10 @@ policy:
       detach_policy: False  # the encoders trained only by the world model
       prior_expert: False  # the joint transition's prediction as one more gPoE expert (a recurrent belief)
       prior_dropout: 0.5  # training: the prior expert left out per chunk with this probability
+      kl_balance: null  # null: the plain KL; e.g. 0.8 (DreamerV3 balancing, against the representation collapse)
+      free_nats: 0.0  # each dynamics KL clipped from below at this many nats; 0: none
+      # the prior expert's input: "sample" (the last joint latent) or "moments" (its mean and log variance)
+      prior_input: "sample"
 # training settings
 buffer_size: 1000
 save_freq: 50
