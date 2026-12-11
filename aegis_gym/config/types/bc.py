@@ -107,6 +107,10 @@ class MultimodalCfg(BaseCfg):
     modality_dropout: float = 0.0
     # the fusion's names that may drop (camera_<i>, the state_obs entries); empty: all
     modality_dropout_names: list[str] = field(default_factory=list)
+    # per-modality probabilities in place of `modality_dropout` for the listed names (same order as the
+    # probabilities), e.g. a state input the student should not lean on dropped more often
+    modality_dropout_override_names: list[str] = field(default_factory=list)
+    modality_dropout_override_probs: list[float] = field(default_factory=list)
     dynamics: DynamicsCfg = field(default_factory=DynamicsCfg)
 
 

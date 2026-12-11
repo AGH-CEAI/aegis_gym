@@ -668,9 +668,17 @@ class Policy(nn.Module):
             for n in names
             if not cfg.modality_dropout_names or n in cfg.modality_dropout_names
         ]
-        present = (
-            th.rand(batch_size, len(droppable), device=device) >= cfg.modality_dropout
+        overrides = dict(
+            zip(
+                cfg.modality_dropout_override_names,
+                cfg.modality_dropout_override_probs,
+                strict=True,
+            )
         )
+        probs = th.tensor(
+            [overrides.get(n, cfg.modality_dropout) for n in droppable], device=device
+        )
+        present = th.rand(batch_size, len(droppable), device=device) >= probs
         if len(droppable) == len(names):
             # at least one modality stays: a random one of those all dropped
             none = ~present.any(dim=1)
