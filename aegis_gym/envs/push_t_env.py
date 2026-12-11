@@ -149,6 +149,11 @@ class PushTEnv(BaseEnv):
             self.table_top_z + env_dict["tcp_height_ratio"] * self._TEE_DIMS[2]
         )
         self.tcp_start_xy = list(env_dict["tcp_start_xy"])
+        tcp_start_rand = env_dict["tcp_start_randomization"]
+        self.tcp_start_rand_prob = tcp_start_rand["prob"]
+        self.tcp_start_rand_x = list(tcp_start_rand["x_range"])
+        self.tcp_start_rand_y = list(tcp_start_rand["y_range"])
+        self.tcp_start_rand_min_tee_dist = tcp_start_rand["min_tee_dist"]
         self.tcp_quat = list(env_dict["tcp_quat"])
         self.tcp_hold_z_gain = env_dict["tcp_hold_z_gain"]
         self.tcp_hold_rot_gain = env_dict["tcp_hold_rot_gain"]
@@ -215,6 +220,16 @@ class PushTEnv(BaseEnv):
             # TCP height above the table as a fraction of the tee height
             "tcp_height_ratio": 0.5,
             "tcp_start_xy": [0.2, 0.0],
+            # training only (not with the evaluation seeds): with this probability an episode starts
+            # with the TCP at a uniform x / y in the ranges (default: around the goal) instead of
+            # `tcp_start_xy`, at least `min_tee_dist` from the tee footprint (else the default start)
+            # - breaks "the tool near the goal <=> the tee at the goal" of the teacher's data
+            "tcp_start_randomization": {
+                "prob": 0.0,
+                "x_range": [0.38, 0.56],
+                "y_range": [-0.1, 0.1],
+                "min_tee_dist": 0.04,
+            },
             # downward facing TCP (w, x, y, z), kept fixed during the episode
             "tcp_quat": [0.0, 1.0, 0.0, 0.0],
             # P gains [1/s] of holding the TCP height and orientation
@@ -502,16 +517,19 @@ class PushTEnv(BaseEnv):
             return
         self.episode_length_buf[envs_idx] = 0
 
+        randomize_domain = self._is_domain_randomized() and seeds is None
+        if self.goal_rand_enabled:
+            self._randomize_goal(envs_idx=envs_idx, seeds=seeds)
+        tee_pose = self._get_random_tee_pose(num_reset=len(envs_idx), seeds=seeds)
+        self.tcp_start_pose[envs_idx] = self._sample_tcp_start_poses(
+            tee_pose=tee_pose, seeded=seeds is not None
+        )
+
         self.manipulator.ctrl_gripper_close(envs_idx)
         self.manipulator.ctrl_go_to_home(envs_idx)
         self.manipulator.ctrl_reset_to_pose(
             pose=self.tcp_start_pose[envs_idx], open_gripper=False, envs_idx=envs_idx
         )
-
-        randomize_domain = self._is_domain_randomized() and seeds is None
-        if self.goal_rand_enabled:
-            self._randomize_goal(envs_idx=envs_idx, seeds=seeds)
-        tee_pose = self._get_random_tee_pose(num_reset=len(envs_idx), seeds=seeds)
         self.object.set_pose(pose=tee_pose, envs_idx=envs_idx)
         self.last_pose_dist[envs_idx] = self._tee_to_goal_pose_distance()[envs_idx]
         self.last_tcp_dist[envs_idx] = self._tcp_to_tee_footprint_distance()[envs_idx]
@@ -874,13 +892,40 @@ class PushTEnv(BaseEnv):
         progress = (self.last_tcp_dist - self.tcp_dist) / self.pose_dist_scale
         return progress / self.policy_dt
 
+    def _sample_tcp_start_poses(self, tee_pose: th.Tensor, seeded: bool) -> th.Tensor:
+        """[N, 7] episode start poses of the TCP for the [N, 7] `tee_pose`s (see `tcp_start_randomization`)."""
+        num = tee_pose.shape[0]
+        poses = th.tensor(
+            [*self.tcp_start_xy, self.tcp_height, *self.tcp_quat],
+            device=self.device,
+            dtype=th.float32,
+        ).repeat(num, 1)
+        if seeded or self.tcp_start_rand_prob <= 0.0:
+            return poses
+        u = th.rand(num, 3, device=self.device)
+        (x0, x1), (y0, y1) = self.tcp_start_rand_x, self.tcp_start_rand_y
+        xy = th.stack([x0 + u[:, 1] * (x1 - x0), y0 + u[:, 2] * (y1 - y0)], dim=-1)
+        dist = self._xy_to_tee_footprint_distance(xy, tee_pose)
+        moved = (u[:, 0] < self.tcp_start_rand_prob) & (
+            dist >= self.tcp_start_rand_min_tee_dist
+        )
+        poses[moved, :2] = xy[moved]
+        return poses
+
     def _tcp_to_tee_footprint_distance(self) -> th.Tensor:
         """
         Planar distance from the TCP to the closest point of the tee footprint, i.e. the
         spot the TCP can actually reach, instead of the tee origin lying inside the crossbar.
         """
-        tcp_xy = self.manipulator.get_tcp_pose()[:, :2]
-        tee_pose = self.object.get_pose()
+        return self._xy_to_tee_footprint_distance(
+            self.manipulator.get_tcp_pose()[:, :2], self.object.get_pose()
+        )
+
+    def _xy_to_tee_footprint_distance(
+        self, xy: th.Tensor, tee_pose: th.Tensor
+    ) -> th.Tensor:
+        """Planar distance from the [N, 2] `xy` points to the footprints of the [N, 7] `tee_pose`s."""
+        tcp_xy = xy
         yaw = quat_to_z_euler(tee_pose[:, 3:])
         # TCP expressed in the tee frame
         local = self._rotate_xy(tcp_xy - tee_pose[:, :2], -yaw)
