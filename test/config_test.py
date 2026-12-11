@@ -414,3 +414,48 @@ def test_launch_args_ignored_by_read_only_config_are_reported(caplog):
     assert "`--max-iterations` (7) is ignored" in caplog.text
     assert "`--env-dict` (0.9) is ignored" in caplog.text
     assert "env.env_specific_dict.friction" in caplog.text
+
+
+def _dataclass_type(annotation, module):
+    """The dataclass of a field's annotation (a type or its name), None for a plain value."""
+    import dataclasses
+    import typing
+
+    if isinstance(annotation, str):
+        annotation = getattr(module, annotation, None)
+    for arg in typing.get_args(annotation) or (annotation,):
+        if dataclasses.is_dataclass(arg):
+            return arg
+    return None
+
+
+def _yaml_vs_fields(cls, data: dict, path: str = "") -> list[str]:
+    import dataclasses
+    import sys
+
+    module = sys.modules[cls.__module__]
+    fields = {f.name: f for f in dataclasses.fields(cls)}
+    problems = [f"missing in the yaml: {path}{k}" for k in fields if k not in data]
+    problems += [f"no such field: {path}{k}" for k in data if k not in fields]
+    for name, field in fields.items():
+        sub = _dataclass_type(field.type, module)
+        value = data.get(name)
+        if sub is None or not isinstance(value, dict):
+            continue
+        if "list[" in str(
+            field.type
+        ):  # a list of dataclasses, in the yaml keyed by the index
+            for key, item in value.items():
+                problems += _yaml_vs_fields(sub, item, f"{path}{name}.{key}.")
+        else:
+            problems += _yaml_vs_fields(sub, value, f"{path}{name}.")
+    return problems
+
+
+def test_the_default_bc_yaml_lists_every_field_of_the_bc_config():
+    import yaml
+
+    from aegis_gym.config.types.bc import BCCfg
+
+    path = Path(__file__).parents[1] / "aegis_gym/config/defaults/bc.yaml"
+    assert _yaml_vs_fields(BCCfg, yaml.safe_load(path.read_text())) == []
