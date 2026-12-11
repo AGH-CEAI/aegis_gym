@@ -445,9 +445,16 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 eval_due = use_eval and (
                     (it + 1) % eval_interval == 0 or it + 1 == end_iter
                 )
+                metrics = None
                 if preview_due:
-                    metrics = preview(it)
-                    if not use_eval:
+                    try:
+                        metrics = preview(it)
+                    except Exception:  # noqa: BLE001 (the renderer, numpy and cv2 errors alike)
+                        # the preview is a diagnostic: a failure there must not end the training
+                        get_logger("BCRunner").exception(
+                            f"The policy preview at iteration {it} failed, the training goes on"
+                        )
+                    if metrics is not None and not use_eval:
                         self._update_best_model(
                             it, score=(metrics["success_rate"], metrics["mean_return"])
                         )

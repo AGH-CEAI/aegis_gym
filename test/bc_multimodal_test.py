@@ -277,3 +277,14 @@ def test_training_iterations_update_the_multimodal_student(
     if fusion == "gpoe":
         assert any(k.startswith("multimodal.gate.") for k in changed)
         assert len(scalars["BC/fusion_weight_reference_offset"]) == 5
+
+
+def test_a_failing_policy_preview_does_not_end_the_training(tmp_path):
+    runner = _training_runner(tmp_path, "concat", 0.0, {"type": "none"})
+
+    def preview(it: int) -> dict[str, float]:
+        raise ValueError("a rendering error")
+
+    runner.learn(num_learning_iterations=3, preview=preview, preview_interval=1)
+
+    assert len(runner.logger.scalars["Loss/action"]) == 3
