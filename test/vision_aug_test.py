@@ -404,3 +404,100 @@ def test_the_target_box_only_on_its_cameras_with_its_window_and_needs_a_goal():
     assert all(
         (no_goal._augment(_images())[m.value] == 0.5).all() for m in IMAGE_MODALITIES
     )
+
+
+def test_per_episode_photometric_aug_is_constant_within_episode_and_changes_on_resample():
+    cfg = ImageAugCfg(
+        enabled=True,
+        per_episode_aug=True,
+        brightness_jitter=0.4,
+        contrast_jitter=0.4,
+        gaussian_noise_std=0.0,
+        gamma_range=0.4,
+        channel_jitter=0.2,
+        blur_prob=0.0,
+    )
+    wrapper = _wrapper(cfg)
+    wrapper.resample_augmentation()
+    key = IMAGE_MODALITIES[0].value
+    # Non-uniform image so contrast and gamma have visible effect
+    base_im = (
+        th.linspace(0.2, 0.8, RES[0] * RES[1])
+        .view(1, 1, *RES)
+        .expand(NUM_ENVS, 3, *RES)
+        .clone()
+    )
+    td1 = TensorDict(
+        {m.value: base_im.clone() for m in IMAGE_MODALITIES}, batch_size=[NUM_ENVS]
+    )
+    td2 = TensorDict(
+        {m.value: base_im.clone() for m in IMAGE_MODALITIES}, batch_size=[NUM_ENVS]
+    )
+
+    first = wrapper._augment(td1)[key]
+    second = wrapper._augment(td2)[key]
+    assert th.equal(first, second)
+
+    wrapper.resample_augmentation()
+    td3 = TensorDict(
+        {m.value: base_im.clone() for m in IMAGE_MODALITIES}, batch_size=[NUM_ENVS]
+    )
+    after_resample = wrapper._augment(td3)[key]
+    assert not th.equal(first, after_resample)
+
+
+def test_freeze_does_not_leak_previous_episode_frame_after_reset():
+    wrapper = _dropout_wrapper(
+        max_start_steps=2, min_steps=0, max_steps=0, fill="freeze"
+    )
+    wrapper._aug_profile["dropout_start"][:] = 2
+    key = IMAGE_MODALITIES[0].value
+
+    # Episode 1 records frame value 0.8
+    wrapper._augment(_images(0.8))
+    _steps(wrapper, 1)
+
+    # Episode 2 resets and starts immediately dropped (start == 0): must not show 0.8
+    wrapper.resample_augmentation()
+    wrapper._aug_profile["dropout_start"][:] = 0
+    out = wrapper._augment(_images(0.3))[key]
+    assert (out == 0.0).all()
+
+
+def test_cutouts_use_width_height_order_for_nonsquare_resolution():
+    # image_resolution follows (W, H) across aegis_gym envs
+    env = SimpleNamespace(num_envs=NUM_ENVS, device=th.device("cpu"), _scene=None)
+    cfg = _no_photometric(prob=1.0, min_size=12, max_size=24)
+    wrapper = VisionAugEnvWrapper(
+        env=env, cfg_image_aug=cfg, cfg_env=SimpleNamespace(image_resolution=(24, 12))
+    )
+    assert (wrapper._aug_profile["cutout_h"] <= 12).all()
+    assert (wrapper._aug_profile["cutout_w"] <= 24).all()
+    assert (wrapper._aug_profile["cutout_w"] > 12).any()
+
+    im = TensorDict(
+        {m.value: th.full((NUM_ENVS, 3, 12, 24), 0.5) for m in IMAGE_MODALITIES},
+        batch_size=[NUM_ENVS],
+    )
+    out = wrapper._augment(im)[IMAGE_MODALITIES[0].value]
+    assert out.shape == (NUM_ENVS, 3, 12, 24)
+    assert (out == 0.0).any()
+
+
+def test_get_observations_applies_augmentation_once():
+    wrapper = _wrapper(_no_photometric(prob=1.0, max_size=4))
+    wrapper._env.get_modality_observations = lambda modalities=None: _images()
+    wrapper._env._build_agent_observations = lambda obs: obs
+    wrapper._env._format_rslrl_observations = lambda obs: obs
+
+    calls = 0
+    orig = wrapper._augment
+
+    def spy(obs):
+        nonlocal calls
+        calls += 1
+        return orig(obs)
+
+    wrapper._augment = spy
+    wrapper.get_observations()
+    assert calls == 1

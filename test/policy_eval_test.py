@@ -306,3 +306,51 @@ def test_the_gate_statistics_are_the_mean_over_the_steps(tmp_path):
     )
 
     assert metrics["gate_weight_cam_scene"] == pytest.approx(0.3, abs=0.02)
+
+
+def test_dr_and_blackout_evaluations_step_and_reseed_wrapper(tmp_path):
+    from aegis_gym.envs.wrappers.base_wrapper import BaseEnvWrapper
+
+    class _TrackingWrapper(BaseEnvWrapper):
+        _scene = None
+
+        def __init__(self, env):
+            super().__init__(env)
+            self.step_count = 0
+            self.resampled_colors: list[float] = []
+
+        def apply_domain_randomization(self, envs_idx: th.Tensor) -> None:
+            self._env.apply_domain_randomization(envs_idx)
+            self.resampled_colors.append(float(th.rand(1)))
+
+        def resample_augmentation(self) -> None:
+            self.resampled_colors.append(float(th.rand(1)))
+
+        def step(self, actions: th.Tensor):
+            self.step_count += 1
+            return self._env.step(actions)
+
+    # DR evaluation: steps through wrapper so wrapper episode clocks advance
+    dr_wrapper = _TrackingWrapper(_SeededEnv())
+    _evaluator(dr_wrapper, tmp_path, dr_seed=7).evaluate(
+        policy=lambda obs: th.zeros(NUM_ENVS, 2), iteration=0
+    )
+    assert dr_wrapper.step_count > 0
+    assert len(dr_wrapper.resampled_colors) == 3
+
+    # Image-only condition (e.g. --eval-camera-blackout) in nominal domain:
+    # resamples wrapper per wave deterministically and keeps scene physics nominal
+    def run_blackout() -> _TrackingWrapper:
+        w = _TrackingWrapper(_SeededEnv())
+        PolicyEvaluator(
+            env=w, seeds=SEEDS, out_dir=tmp_path, condition="blackout_cam_scene"
+        ).evaluate(policy=lambda obs: th.zeros(NUM_ENVS, 2), iteration=0)
+        return w
+
+    first = run_blackout()
+    second = run_blackout()
+    assert first.step_count > 0
+    assert first._env.randomizations == []  # scene physics stays nominal
+    assert len(first.resampled_colors) == 3  # redrawn once per wave
+    assert len(set(first.resampled_colors)) == 3
+    assert first.resampled_colors == second.resampled_colors
