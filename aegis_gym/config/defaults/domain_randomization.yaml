@@ -82,7 +82,7 @@ admittance:
     mass_scale_range: [0.8, 1.2]
     stiffness_scale_range: [0.7, 1.3]
     damping_ratio_scale_range: [0.8, 1.2]
-    tracking_lag_s_range: [0.035, 0.055]  # [s]
+    tracking_lag_s_range: [0.045, 0.065]  # [s]
 object_physics:
     enabled: False
     # Per-episode scaling of dynamic scene object friction and mass (e.g. Push-T tee).

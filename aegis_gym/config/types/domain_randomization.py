@@ -128,7 +128,7 @@ class AdmittanceDRCfg(ToggleCfg):
     mass_scale_range: list[float] = field(default_factory=lambda: [0.8, 1.2])
     stiffness_scale_range: list[float] = field(default_factory=lambda: [0.7, 1.3])
     damping_ratio_scale_range: list[float] = field(default_factory=lambda: [0.8, 1.2])
-    tracking_lag_s_range: list[float] = field(default_factory=lambda: [0.035, 0.055])
+    tracking_lag_s_range: list[float] = field(default_factory=lambda: [0.045, 0.065])
 
 
 @dataclass(slots=True, frozen=True)

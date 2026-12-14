@@ -59,6 +59,8 @@ class GenesisManipulator(BaseManipulator):
         max_linear_speed: float,
         max_angular_speed: float,
         device: th.device | None = None,
+        admittance_substeps: int | None = None,
+        obs_lead_s: float = 0.01,
     ):
         super().__init__(device=device)
 
@@ -69,6 +71,20 @@ class GenesisManipulator(BaseManipulator):
         self._available_cameras = available_cameras
         self._cfg_robot = cfg_robot
         self._policy_dt = policy_dt
+        self._admittance_substeps = int(
+            admittance_substeps
+            if admittance_substeps is not None
+            else cfg_robot.admittance_substeps
+        )
+        self._physics_step_dt = policy_dt / self._admittance_substeps
+        self._a1_segment_remainder = min(max(obs_lead_s / policy_dt, 0.0), 1.0)
+        self._nominal_tracking_lag_s = float(cfg_robot.admittance_tracking_lag_s)
+        self._tracking_lag_s = th.full(
+            (num_envs, 1),
+            self._nominal_tracking_lag_s,
+            dtype=th.float32,
+            device=self.device,
+        )
         self._ft_residual_bias = th.zeros(
             (num_envs, 6), dtype=th.float32, device=self.device
         )
@@ -162,13 +178,24 @@ class GenesisManipulator(BaseManipulator):
             num_envs=num_envs,
             device=self.device,
             params=AdmittanceParams(
+                mass=cfg_robot.admittance_mass,
+                stiffness=cfg_robot.admittance_stiffness,
+                damping_ratio=cfg_robot.admittance_damping_ratio,
+                filter_coefficient=cfg_robot.admittance_filter_coefficient,
                 max_step_lin=cfg_robot.admittance_max_step_lin,
                 max_offset_lin=cfg_robot.admittance_max_offset_lin,
                 max_spring_offset=cfg_robot.admittance_max_offset_lin,
                 max_step_change_lin=accel * policy_dt**2 if accel > 0.0 else None,
+                humble_spring=cfg_robot.admittance_humble_spring,
             ),
         )
         self._a1_commanded = th.zeros(num_envs, 3, device=self.device)
+        self._pending_admittance: dict[str, th.Tensor | bool | None] | None = None
+        self._step_avg_wrench: th.Tensor | None = None
+        self._step_avg_wrench_step = -1
+        # Lazily registered entities for substep-aggregated contact queries (`get_contacts_with`).
+        self._tracked_contacts: dict[int, tuple[object, th.Tensor]] = {}
+        self._tracked_contacts_step = -1
         self._tool_com_vel_prev: th.Tensor | None = None
         self._tool_com_acc: th.Tensor | None = None
         self._tool_acc_step = -1
@@ -326,6 +353,7 @@ class GenesisManipulator(BaseManipulator):
         open_gripper: bool | None = None,
         envs_idx: th.Tensor | None = None,
     ) -> None:
+        self._pending_admittance = None
         self._admittance.deactivate()
         action[:, :3] *= self.max_linear_speed
         action[:, 3:] *= self.max_angular_speed
@@ -431,39 +459,105 @@ class GenesisManipulator(BaseManipulator):
         )
         return th.cat([q_vel, finger_zeros], dim=-1)
 
-    def ctrl_apply_delta_pose_action(
-        self,
-        delta: th.Tensor,
-        open_gripper: bool | None = None,
-        envs_idx: th.Tensor | None = None,
-    ) -> th.Tensor:
-        """Mirrors the real chain (see `SimAdmittance`): limited reference plus the spring offset,
-        tracked by the stiff joint PD like the UR tracks servoj. The joint target is the measured
-        joints plus the IK step to the target pose, so the PD lag does not wind up."""
-        adm = self._admittance
-        starting = ~adm.active
-        if bool(starting.any()):
-            self._tare_envs(starting)
-        pos, quat = self.get_tcp_position(), self.get_tcp_orientation()
-        force = transform_by_quat(self.get_ft_wrench()[:, :3], self.get_ft_frame_quat())
-        adm.activate(pos, quat, force)
-        self._a1_commanded[starting] = pos[starting]
-        tracking_error = pos - self._a1_commanded
-        clipped, applied_dp, applied_dr = adm.step_reference(
-            delta[:, :3], delta[:, 3:6], pos, quat
-        )
-        adm.step_spring(force, self._policy_dt, tracking_error)
+    def _velocity_ik_pair(
+        self, ee_vel_a: th.Tensor, ee_vel_b: th.Tensor
+    ) -> tuple[th.Tensor, th.Tensor]:
+        """Solves velocity IK for two [num_envs, 6] twists with a single Jacobian factorization.
+        Returns arm joint velocities `(q_a, q_b)` each of shape [num_envs, arm_dof_dim]."""
+        jacobian = self._robot_entity.get_jacobian(link=self._ee_link)
+        jacobian_arm = jacobian[:, :, self._arm_dof_idx]  # [N, 6, arm_dof_dim]
+        rhs = th.stack([ee_vel_a, ee_vel_b], dim=-1)  # [N, 6, 2]
+        match self._ik_method:
+            case "gs_ikv":
+                q_pair = th.linalg.pinv(jacobian_arm) @ rhs
+            case "dls_ikv":
+                lambda_val = 0.01
+                jacobian_T = jacobian_arm.transpose(1, 2)
+                lambda_matrix = (lambda_val**2) * th.eye(
+                    n=jacobian_arm.shape[1], device=self.device
+                )
+                q_pair = jacobian_T @ th.linalg.solve(
+                    jacobian_arm @ jacobian_T + lambda_matrix, rhs
+                )
+            case _:
+                raise ValueError(f"Invalid IK method: {self._ik_method}")
+        return q_pair[:, :, 0], q_pair[:, :, 1]
 
-        lin_vel = applied_dp / self._policy_dt
-        rot_vel = applied_dr / self._policy_dt
-        self._a1_commanded = adm.target_pos() - self._A1_SEGMENT_REMAINDER * applied_dp
-        target_pos = (
-            self._a1_commanded
-            - lin_vel * self._A1_TRACKING_LAG_S
-            + adm.step_velocity_memory(lin_vel, self._policy_dt)
+    def set_admittance_dynamics(
+        self,
+        mass: th.Tensor,
+        stiffness: th.Tensor,
+        damping_ratio: th.Tensor,
+        tracking_lag_s: th.Tensor,
+        envs_idx: th.Tensor | None = None,
+    ) -> None:
+        """Sets per-env simulated admittance compliance and tracking lag (for DR)."""
+        self._admittance.set_dynamics(
+            mass=mass,
+            stiffness=stiffness,
+            damping_ratio=damping_ratio,
+            envs_idx=envs_idx,
         )
+        lag = tracking_lag_s.reshape(-1, 1).to(
+            dtype=self._tracking_lag_s.dtype, device=self.device
+        )
+        if envs_idx is None:
+            self._tracking_lag_s[:] = lag
+        else:
+            self._tracking_lag_s[envs_idx] = lag
+
+    def reset_nominal_admittance(self) -> None:
+        self._admittance.reset_nominal_dynamics()
+        self._tracking_lag_s.fill_(self._nominal_tracking_lag_s)
+
+    def has_pending_admittance_step(self) -> bool:
+        return self._pending_admittance is not None
+
+    def _apply_admittance_substep(self, substep_idx: int) -> None:
+        plan = self._pending_admittance
+        assert plan is not None
+        adm = self._admittance
+        n_adm = self._admittance_substeps
+        adm_dt = self._physics_step_dt
+        frac = (substep_idx + 1) / n_adm
+
+        pos, quat = self.get_tcp_position(), self.get_tcp_orientation()
+        force = transform_by_quat(
+            self.get_ft_wrench(raw_substep=True)[:, :3], self.get_ft_frame_quat()
+        )
+        prev_ref = plan["prev_ref"]
+        prev_ref_quat = plan["prev_ref_quat"]
+        applied_dp = plan["applied_dp"]
+        applied_dr = plan["applied_dr"]
+        lin_vel = plan["lin_vel"]
+        rot_vel = plan["rot_vel"]
+
+        ref_k = prev_ref + frac * applied_dp
+        ref_qk = transform_quat_by_quat(
+            rotvec_to_quat(frac * applied_dr), prev_ref_quat
+        )
+
+        if adm.params.humble_spring:
+            tracking_error = pos - self._a1_commanded
+            adm.step_spring(force, adm_dt, tracking_error)
+            self._a1_commanded = (
+                ref_k + adm.offset - self._a1_segment_remainder * applied_dp
+            )
+            target_pos = (
+                self._a1_commanded
+                - lin_vel * self._tracking_lag_s
+                + adm.step_velocity_memory(lin_vel, adm_dt)
+            )
+        else:
+            adm.step_spring(force, adm_dt, tracking_error=None)
+            target_pos = (
+                ref_k
+                + adm.offset
+                - lin_vel * self._tracking_lag_s
+                + adm.step_velocity_memory(lin_vel, adm_dt)
+            )
         target_quat = transform_quat_by_quat(
-            rotvec_to_quat(-rot_vel * self._A1_TRACKING_LAG_S), adm.ref_quat
+            rotvec_to_quat(-rot_vel * self._tracking_lag_s), ref_qk
         )
         pose_error = th.cat(
             [target_pos - pos, quat_to_rotvec_error(target_quat, quat)], dim=-1
@@ -471,12 +565,14 @@ class GenesisManipulator(BaseManipulator):
         feedforward = th.cat([lin_vel + adm.offset_vel, rot_vel], dim=-1)
         q_pos = self._robot_entity.get_qpos()
         arm = self._arm_dof_idx
+        dq_pos, dq_vel = self._velocity_ik_pair(pose_error, feedforward)
         self._robot_entity.control_dofs_position_velocity(
-            position=q_pos[:, arm] + self._velocity_ik(pose_error)[:, arm],
-            velocity=self._velocity_ik(feedforward)[:, arm],
+            position=q_pos[:, arm] + dq_pos,
+            velocity=dq_vel,
             dofs_idx_local=arm,
         )
 
+        open_gripper = plan["open_gripper"]
         if open_gripper is not None:
             q_pos[:, self._fingers_dof] = (
                 self._gripper_open_dof if open_gripper else self._gripper_close_dof
@@ -484,6 +580,66 @@ class GenesisManipulator(BaseManipulator):
             self._robot_entity.control_dofs_position(
                 position=q_pos[:, self._fingers_dof], dofs_idx_local=self._fingers_dof
             )
+
+    def execute_admittance_substeps(self, scene_step_fn: Callable[[], None]) -> None:
+        """Runs the `admittance_substeps` coupled spring + physics iterations for one policy step."""
+        n_adm = self._admittance_substeps
+        wrench_sum = th.zeros((self._num_envs, 6), dtype=th.float32, device=self.device)
+        for obj_id, (obj, _) in list(self._tracked_contacts.items()):
+            self._tracked_contacts[obj_id] = (
+                obj,
+                th.zeros(self._num_envs, dtype=th.bool, device=self.device),
+            )
+        for k in range(n_adm):
+            if k > 0:
+                self._apply_admittance_substep(k)
+            scene_step_fn()
+            wrench_sum = wrench_sum + self.get_ft_wrench(raw_substep=True)
+            for obj_id, (obj, acc) in list(self._tracked_contacts.items()):
+                self._tracked_contacts[obj_id] = (
+                    obj,
+                    acc | self._query_contacts_with_now(obj),
+                )
+        self._step_avg_wrench = wrench_sum / float(n_adm)
+        self._step_avg_wrench_step = self._gs_scene.sim.cur_step_global
+        self._tracked_contacts_step = self._gs_scene.sim.cur_step_global
+        self._pending_admittance = None
+
+    def ctrl_apply_delta_pose_action(
+        self,
+        delta: th.Tensor,
+        open_gripper: bool | None = None,
+        envs_idx: th.Tensor | None = None,
+    ) -> th.Tensor:
+        """Mirrors the real chain (see `SimAdmittance`): limited reference plus the spring offset,
+        tracked by the stiff joint PD like the UR tracks servoj. When `admittance_substeps > 1`,
+        the reference is stepped once per policy step and interpolated across coupled spring +
+        physics substeps in `GenesisScene.step()`."""
+        adm = self._admittance
+        starting = ~adm.active
+        if bool(starting.any()):
+            self._tare_envs(starting)
+        pos, quat = self.get_tcp_position(), self.get_tcp_orientation()
+        force = transform_by_quat(
+            self.get_ft_wrench(raw_substep=True)[:, :3], self.get_ft_frame_quat()
+        )
+        adm.activate(pos, quat, force)
+        self._a1_commanded[starting] = pos[starting]
+        prev_ref = adm.ref_pos.clone()
+        prev_ref_quat = adm.ref_quat.clone()
+        clipped, applied_dp, applied_dr = adm.step_reference(
+            delta[:, :3], delta[:, 3:6], pos, quat
+        )
+        self._pending_admittance = {
+            "prev_ref": prev_ref,
+            "prev_ref_quat": prev_ref_quat,
+            "applied_dp": applied_dp,
+            "applied_dr": applied_dr,
+            "lin_vel": applied_dp / self._policy_dt,
+            "rot_vel": applied_dr / self._policy_dt,
+            "open_gripper": open_gripper,
+        }
+        self._apply_admittance_substep(0)
         return clipped
 
     def get_tcp_reference(self) -> th.Tensor:
@@ -496,6 +652,7 @@ class GenesisManipulator(BaseManipulator):
     def ctrl_apply_joints_diff_action(
         self, joints_diff: th.Tensor, envs_idx: th.Tensor | None = None
     ) -> None:
+        self._pending_admittance = None
         self._admittance.deactivate()
         q_pos = self._robot_entity.get_qpos() + joints_diff
         self._robot_entity.control_dofs_position(position=q_pos)
@@ -506,6 +663,7 @@ class GenesisManipulator(BaseManipulator):
         open_gripper: bool | None = None,
         envs_idx: th.Tensor | None = None,
     ) -> None:
+        self._pending_admittance = None
         self._admittance.deactivate()
         q_pos = self._robot_entity.inverse_kinematics(
             link=self._ee_link,
@@ -532,6 +690,7 @@ class GenesisManipulator(BaseManipulator):
             if envs_idx is not None
             else th.arange(self._num_envs, device=self.device)
         )
+        self._pending_admittance = None
         self._admittance.deactivate(idx)
         # IK is seeded with the current joints, so reset to home beforehand to keep the arm configuration
         q_pos = self._robot_entity.inverse_kinematics(
@@ -558,6 +717,7 @@ class GenesisManipulator(BaseManipulator):
             else th.arange(self._num_envs, device=self.device)
         )
 
+        self._pending_admittance = None
         self._admittance.deactivate(idx)
         default_joint_angles = th.tensor(
             self._default_joint_angles, dtype=th.float32, device=self.device
@@ -577,6 +737,7 @@ class GenesisManipulator(BaseManipulator):
             else th.arange(self._num_envs, device=self.device)
         )
 
+        self._pending_admittance = None
         self._admittance.deactivate(idx)
         joints = joints.reshape(-1, self._arm_dof_dim).to(
             dtype=th.float32, device=self.device
@@ -664,8 +825,29 @@ class GenesisManipulator(BaseManipulator):
 
         return th.cat([force, torque], dim=-1)
 
-    def get_ft_wrench(self) -> th.Tensor:
-        """The simulated F/T measurement, tared when `set_ft_bias()` has been called."""
+    def get_ft_wrench(self, raw_substep: bool = False) -> th.Tensor:
+        """The simulated F/T measurement, tared when `set_ft_bias()` has been called.
+
+        When admittance substepping is active (`admittance_substeps > 1`), returns the wrench
+        averaged across the policy step's substeps unless `raw_substep=True` (used internally by
+        the substepped spring controller).
+        """
+        if (
+            not raw_substep
+            and self._step_avg_wrench is not None
+            and self._step_avg_wrench_step == self._gs_scene.sim.cur_step_global
+        ):
+            wrench_instant = self.get_ft_wrench_raw()
+            if self._ft_bias is not None:
+                wrench_instant = wrench_instant - self._ft_bias
+            wrench_instant = (
+                wrench_instant + self._ft_residual_bias + self._advance_ft_drift()
+            )
+            return th.where(
+                self._teleported_since_step().unsqueeze(-1),
+                wrench_instant,
+                self._step_avg_wrench,
+            )
         wrench = self.get_ft_wrench_raw()
         if self._ft_bias is not None:
             wrench = wrench - self._ft_bias
@@ -686,12 +868,12 @@ class GenesisManipulator(BaseManipulator):
         self._ft_drift_walk = walk_std.to(dtype=th.float32, device=self.device)
 
     def _advance_ft_drift(self) -> th.Tensor:
-        """The drift since the last tare, advanced once per `scene.step()`."""
+        """The drift since the last tare, advanced once per `gs_scene.step()`."""
         step = self._gs_scene.sim.cur_step_global
         if step != self._ft_drift_step:
             if self._ft_drift_step >= 0:
                 steps = step - self._ft_drift_step
-                dt = steps * self._policy_dt
+                dt = steps * self._physics_step_dt
                 self._ft_drift = (
                     self._ft_drift
                     + self._ft_drift_rate * dt
@@ -765,10 +947,11 @@ class GenesisManipulator(BaseManipulator):
             else:
                 # a teleport since the last update breaks the velocity difference
                 prev_teleported = self._teleport_step >= self._tool_acc_step
+                dt = max(step - self._tool_acc_step, 1) * self._physics_step_dt
                 self._tool_com_acc = th.where(
                     prev_teleported[:, None, None],
                     0.0,
-                    (com_vel - self._tool_com_vel_prev) / self._policy_dt,
+                    (com_vel - self._tool_com_vel_prev) / dt,
                 )
             self._tool_com_vel_prev = com_vel.clone()
             self._tool_acc_step = step
@@ -878,6 +1061,26 @@ class GenesisManipulator(BaseManipulator):
         )
         # the contacts of a teleported env are from before the teleport
         return th.where(self._teleported_since_step().unsqueeze(-1), 0.0, wrench)
+
+    def _query_contacts_with_now(self, obj) -> th.Tensor:
+        entity = getattr(obj, "entity", getattr(obj, "_obj", obj))
+        contacts = self._robot_entity.get_contacts(with_entity=entity, is_padded=True)
+        valid = contacts["valid_mask"]
+        if valid.numel() == 0:
+            return th.zeros(self._num_envs, dtype=th.bool, device=self.device)
+        return valid.any(dim=-1) & ~self._teleported_since_step()
+
+    def get_contacts_with(self, obj) -> th.Tensor:
+        """Simulation only: [num_envs] bool, a robot link touched `obj` in any substep of the
+        last policy step."""
+        obj_id = id(obj)
+        if obj_id not in self._tracked_contacts:
+            now = self._query_contacts_with_now(obj)
+            self._tracked_contacts[obj_id] = (obj, now)
+            return now
+        if self._tracked_contacts_step == self._gs_scene.sim.cur_step_global:
+            return self._tracked_contacts[obj_id][1] & ~self._teleported_since_step()
+        return self._query_contacts_with_now(obj)
 
     def get_ft_frame_quat(self) -> th.Tensor:
         """World orientation [num_envs, 4] (WXYZ) of the frame `get_ft_wrench()` reports
