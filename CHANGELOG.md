@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) - Configurable simulated A1 admittance parameters in `robot.yaml` / `RobotCfg` (`admittance_mass`, `admittance_stiffness`, `admittance_damping_ratio`, `admittance_filter_coefficient`, `admittance_tracking_lag_s`, `admittance_humble_spring`, `admittance_substeps`) and per-env admittance compliance & tracking-lag domain randomization (`dr.admittance`).
+- [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) - Dynamic F/T sensor disturbance domain randomization (`dr.ft_sensor_dynamics`: viscous drag, position-dependent cable stiffness, correlated motion noise) and per-env dynamic object friction & mass randomization (`dr.object_physics`, e.g. Push-T tee).
 - [PR-194](https://github.com/AGH-CEAI/aegis_gym/pull/194) - The latent pose decoder in the goal's frame (`bc.policy.latent_pose_frame: goal`, default `world`): the target is the tee relative to the episode's goal (for the randomized goals); the experience buffer stores the goals' x, y, yaw, the training and the policy evaluation measure the errors in the same frame.
 - [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - BC students with a memory (`bc.policy.memory`: `frame_stack`, `gru`, `lstm`, `attention_window`, `hopfield`, optionally `residual`; `identity` is the memoryless student trained on the same chunks, their control; the default `none` keeps the memoryless student and needs no extra package): the memory of the private [`enc_mem_dec`](https://github.com/AGH-CEAI/enc_mem_dec/) package sits between the fused image features (+ `state_obs`) and the action head. The experience buffer stores the episode starts and gives chunks in time order (`sequence_length` steps after a `burn_in` without gradients); the memory state is carried through the rollouts, the preview and the policy evaluation, reset at the first step of each episode.
 - [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - The Push-T's `contact_force` state term of the BC student (`bc.policy.state_obs`): the tared F/T force in the world XY times the env's `force_obs_scale`, as the env's `observe_force` observation; deployable through the gRPC bridge.
@@ -23,10 +25,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [PR-188](https://github.com/AGH-CEAI/aegis_gym/pull/188) - Added script for playing open loop replay from pre-recorded trajectory.
 
 ### Changed
+
+- Sub-stepped coupled admittance + physics loop (`admittance_substeps: 2` by default, configurable divisor of `sim_substeps`) with substep contact aggregation (`get_contacts_with`), step-averaged F/T wrench, combined `_velocity_ik_pair()` Jacobian factorization, and clean velocity-lag tracking model (`admittance_humble_spring: False`, `admittance_tracking_lag_s: 0.055`, calibrated to ~43.9 ms on real UR5e trajectories).
+- `_inertial_wrench_world()` scales downstream link inertia to the calibrated `ft_payload_mass` (`1.3591 kg`) and uses `_physics_step_dt` (invariant to `admittance_substeps`).
+
 ### Deprecated
 ### Removed
 ### Fixed
 
+- `GenesisManipulator._tare_envs()` now records per-env gravity-at-bias via `BaseManipulator.note_ft_bias_pose(mask=...)`, fixing a `-13.33 N` false gravity offset in `get_ft_wrench_compensated()` after admittance activation.
+- Fixed in-place mutation of `RobotCfg.default_arm_dof` during `GenesisManipulator._setup_config()`.
 - [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - `eval.py` runs a BC student through `make_visual_bc_policy()` (its configured `state_obs`, was the TCP pose only, and a memory's state), without the autograd graph, and the loaded BC student is in the eval mode (the BatchNorm running statistics, was the acting batch's).
 
 ### Security
