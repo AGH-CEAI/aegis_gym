@@ -243,9 +243,9 @@ class GenesisManipulator(BaseManipulator):
         self._gravity_link_local_coms: th.Tensor | None = None
         # self._left_finger_link = self._robot_entity.get_link(self._args["gripper_link_names"][0])
         # self._right_finger_link = self._robot_entity.get_link(self._args["gripper_link_names"][1])
-        self._default_joint_angles = self._cfg_robot.default_arm_dof
+        self._default_joint_angles = list(self._cfg_robot.default_arm_dof)
         if self._cfg_robot.default_gripper_dof is not None:
-            self._default_joint_angles += self._cfg_robot.default_gripper_dof
+            self._default_joint_angles.extend(self._cfg_robot.default_gripper_dof)
 
     def _get_downstream_links(self, root_link: RigidLink) -> list[RigidLink]:
         """Links mounted past `root_link` in the kinematic chain (its descendants)."""
@@ -723,6 +723,7 @@ class GenesisManipulator(BaseManipulator):
             self._ft_bias = th.zeros_like(raw)
         self._ft_bias[mask] = raw[mask]
         self._ft_drift[mask] = 0.0
+        self.note_ft_bias_pose(mask=mask)
 
     def clear_ft_bias(self) -> None:
         self._admittance.deactivate()
