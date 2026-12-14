@@ -25,7 +25,7 @@ class RobotCfg(BaseCfg):
     admittance_max_offset_lin: float = 0.02  # [m]
     admittance_max_accel_lin: float = 0.0  # [m/s^2], 0 = off
 
-    # Simulated A1 admittance controller parameters (aegis_control/config/controllers/admittance.yaml)
+    # Simulated admittance controller parameters (aegis_control/config/controllers/admittance.yaml)
     admittance_mass: float = 5.0  # [kg]
     admittance_stiffness: float = 500.0  # [N/m]
     admittance_damping_ratio: float = 1.0
