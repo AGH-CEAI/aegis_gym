@@ -124,6 +124,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 f"min_learning_rate ({self.cfg_train.min_learning_rate}) must be in "
                 f"[0, learning_rate ({self.cfg_train.learning_rate})]."
             )
+        if not (0.0 <= self.cfg_train.ema_decay < 1.0):
+            raise ValueError(
+                f"ema_decay ({self.cfg_train.ema_decay}) must be in [0.0, 1.0)."
+            )
         self._reset_last_layer_cfg = self._resolve_reset_last_layer_cfg(
             interval=self.cfg_train.reset_last_layer_weights_interval,
             part=self.cfg_train.reset_last_layer_weights_part,
@@ -166,6 +170,12 @@ class BehaviorCloningRunner(BasePolicyRunner):
         self._optimizer = th.optim.Adam(
             self._policy.parameters(), lr=self.cfg_train.learning_rate
         )
+        self._ema_steps = 0
+        self._ema_policy: nn.Module | None = None
+        if self.cfg_train.ema_decay > 0.0:
+            self._ema_policy = copy.deepcopy(self._policy).to(self.device).eval()
+            for p in self._ema_policy.parameters():
+                p.requires_grad_(False)
 
         # Experience buffer with pose data
         buffer_args = {
@@ -506,6 +516,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     self._policy.parameters(), self.cfg_train.max_grad_norm
                 )
                 self._optimizer.step()
+                self._update_ema()
 
                 total_action_loss += action_loss.detach()
                 total_pose_loss += pose_loss.detach()
@@ -966,6 +977,26 @@ class BehaviorCloningRunner(BasePolicyRunner):
         for group in self._optimizer.param_groups:
             group["lr"] = lr
 
+    def _update_ema(self) -> None:
+        """Updates EMA shadow weights (with warmup) and syncs BatchNorm / module buffers."""
+        ema_policy = getattr(self, "_ema_policy", None)
+        if ema_policy is None:
+            return
+        self._ema_steps += 1
+        decay = min(
+            self.cfg_train.ema_decay,
+            (1.0 + self._ema_steps) / (10.0 + self._ema_steps),
+        )
+        with th.no_grad():
+            for p_ema, p in zip(
+                ema_policy.parameters(), self._policy.parameters(), strict=True
+            ):
+                p_ema.lerp_(p.detach(), 1.0 - decay)
+            for b_ema, b in zip(
+                ema_policy.buffers(), self._policy.buffers(), strict=True
+            ):
+                b_ema.copy_(b)
+
     def _maybe_reset_last_layer_weights(self, it: int) -> None:
         if not self._reset_last_layer_cfg["enabled"]:
             return
@@ -1112,21 +1143,38 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
     def save(self, path: Path, infos: dict | None = None) -> None:
         """Save model checkpoint in given `path`."""
+        ema_policy = getattr(self, "_ema_policy", None)
         checkpoint = {
-            "model_state_dict": self._policy.state_dict(),
+            "model_state_dict": (
+                ema_policy.state_dict()
+                if ema_policy is not None
+                else self._policy.state_dict()
+            ),
             "optimizer_state_dict": self._optimizer.state_dict(),
             "current_iter": self._current_iter,
             "best_model_score": list(self._best_model_score),
             "best_model_iter": self._best_model_iter,
             "config": self.cfg_train,
         }
+        if ema_policy is not None:
+            checkpoint["raw_model_state_dict"] = self._policy.state_dict()
+            checkpoint["ema_steps"] = self._ema_steps
         th.save(checkpoint, path)
         print(f"Model saved to {path}")
 
     def load(self, path: Path) -> None:
         """Load model checkpoint."""
         checkpoint = th.load(path, map_location=self.device, weights_only=False)
-        self._policy.load_state_dict(checkpoint["model_state_dict"])
+        ema_policy = getattr(self, "_ema_policy", None)
+        if ema_policy is not None:
+            ema_policy.load_state_dict(checkpoint["model_state_dict"])
+            raw_state = checkpoint.get(
+                "raw_model_state_dict", checkpoint["model_state_dict"]
+            )
+            self._policy.load_state_dict(raw_state)
+            self._ema_steps = int(checkpoint.get("ema_steps", 0))
+        else:
+            self._policy.load_state_dict(checkpoint["model_state_dict"])
         self._optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         self._current_iter = checkpoint["current_iter"]
         if self._current_iter == 0:
@@ -1181,6 +1229,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
         return self._current_iter
 
     def get_inference_policy(self, device: th.device) -> Any:
+        ema_policy = getattr(self, "_ema_policy", None)
+        if ema_policy is not None:
+            return ema_policy.to(device)
         return self._policy.to(device)
 
     @property

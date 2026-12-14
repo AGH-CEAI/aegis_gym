@@ -3,6 +3,7 @@ num_steps_per_env: 24
 learning_rate: 0.001
 lr_schedule: "constant"  # constant, cosine
 min_learning_rate: 0.0  # floor for cosine decay (e.g. 0.0001 for online DAgger)
+ema_decay: 0.0  # EMA weight decay (0.0 = off; e.g. 0.999 with BN buffer sync)
 num_epochs: 5
 num_mini_batches: 10
 max_grad_norm: 1.0
