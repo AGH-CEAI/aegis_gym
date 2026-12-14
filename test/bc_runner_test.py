@@ -316,3 +316,29 @@ def test_the_buffer_returns_the_executed_actions_and_rewards():
 
     assert batch["executed_actions"][:, 0, 0].tolist() == [0.0, 1.0]
     assert batch["rewards"][:, 0].tolist() == [10.0, 11.0]
+
+
+def test_cosine_lr_schedule_decays_to_floor():
+    runner = object.__new__(BehaviorCloningRunner)
+    runner.cfg_train = SimpleNamespace(
+        learning_rate=1e-3,
+        lr_schedule="cosine",
+        min_learning_rate=1e-4,
+    )
+    param = th.nn.Parameter(th.zeros(1))
+    runner._optimizer = th.optim.Adam([param], lr=1e-3)
+
+    runner._apply_lr_schedule(it=0, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+    runner._apply_lr_schedule(it=50, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(5.5e-4)
+
+    runner._apply_lr_schedule(it=100, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+    # Constant schedule leaves optimizer lr untouched
+    runner.cfg_train.lr_schedule = "constant"
+    runner._optimizer.param_groups[0]["lr"] = 7e-4
+    runner._apply_lr_schedule(it=50, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(7e-4)

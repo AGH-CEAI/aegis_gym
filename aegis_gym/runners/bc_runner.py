@@ -113,6 +113,17 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
         self._save_recons = self.cfg_train.save_recons
         self._save_recon_freq = self.cfg_train.save_recon_freq
+        if self.cfg_train.lr_schedule not in ("constant", "cosine"):
+            raise ValueError(
+                f"Unknown lr_schedule `{self.cfg_train.lr_schedule}`; use 'constant' or 'cosine'."
+            )
+        if not (
+            0.0 <= self.cfg_train.min_learning_rate <= self.cfg_train.learning_rate
+        ):
+            raise ValueError(
+                f"min_learning_rate ({self.cfg_train.min_learning_rate}) must be in "
+                f"[0, learning_rate ({self.cfg_train.learning_rate})]."
+            )
         self._reset_last_layer_cfg = self._resolve_reset_last_layer_cfg(
             interval=self.cfg_train.reset_last_layer_weights_interval,
             part=self.cfg_train.reset_last_layer_weights_part,
@@ -303,6 +314,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
         start_iter = self._current_iter
         end_iter = start_iter + num_learning_iterations
         for it in range(start_iter, end_iter):
+            self._apply_lr_schedule(it=it, total_iters=end_iter)
             # Collect experience
             start_time = time.time()
             bc_stats = self._collect_with_rl_teacher()
@@ -936,6 +948,23 @@ class BehaviorCloningRunner(BasePolicyRunner):
             return {"enabled": False, "target": target, "interval": None}
 
         return {"enabled": True, "target": target, "interval": interval}
+
+    def _compute_scheduled_lr(self, it: int, total_iters: int) -> float:
+        base_lr = self.cfg_train.learning_rate
+        if self.cfg_train.lr_schedule != "cosine":
+            return base_lr
+        min_lr = self.cfg_train.min_learning_rate
+        if total_iters <= 1:
+            return base_lr
+        progress = min(max(it / (total_iters - 1), 0.0), 1.0)
+        return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+    def _apply_lr_schedule(self, it: int, total_iters: int) -> None:
+        if self.cfg_train.lr_schedule == "constant":
+            return
+        lr = self._compute_scheduled_lr(it=it, total_iters=total_iters)
+        for group in self._optimizer.param_groups:
+            group["lr"] = lr
 
     def _maybe_reset_last_layer_weights(self, it: int) -> None:
         if not self._reset_last_layer_cfg["enabled"]:

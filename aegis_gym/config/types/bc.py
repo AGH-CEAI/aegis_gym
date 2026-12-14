@@ -187,3 +187,6 @@ class BCCfg(BaseCfg):
     clip_teacher_actions: bool = False
     # "uint8" stores the [0, 1] images in 1/255 steps, a quarter of the float32 memory
     image_buffer_dtype: str = "float32"
+    # Learning-rate schedule across training iterations: "constant" or "cosine" (decaying to `min_learning_rate`)
+    lr_schedule: Literal["constant", "cosine"] = "constant"
+    min_learning_rate: float = 0.0

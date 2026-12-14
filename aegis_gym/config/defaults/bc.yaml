@@ -1,6 +1,8 @@
 # basic training parameters
 num_steps_per_env: 24
 learning_rate: 0.001
+lr_schedule: "constant"  # constant, cosine
+min_learning_rate: 0.0  # floor for cosine decay (e.g. 0.0001 for online DAgger)
 num_epochs: 5
 num_mini_batches: 10
 max_grad_norm: 1.0
