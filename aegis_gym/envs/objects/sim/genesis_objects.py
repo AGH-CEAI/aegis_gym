@@ -22,7 +22,6 @@ class _GenesisPoseMixin:
     def _cache_nominal_physics(self) -> None:
         if getattr(self, "_nominal_links_mass", None) is None:
             self._nominal_links_mass = self._obj.get_links_mass().clone()
-            self._nominal_links_inertia = self._obj.get_links_inertia().clone()
 
     def set_friction_ratio(
         self, ratio: th.Tensor, envs_idx: th.Tensor | None = None
@@ -37,7 +36,7 @@ class _GenesisPoseMixin:
     def set_mass_scale(
         self, scale: th.Tensor, envs_idx: th.Tensor | None = None
     ) -> None:
-        """Scales per-env link mass and inertia tensor proportionally."""
+        """Scales per-env link mass relative to the nominal URDF/mesh mass."""
         self._cache_nominal_physics()
         scale_t = scale.to(dtype=th.float32, device=self.device).reshape(-1, 1)
         base_mass = (
@@ -45,15 +44,7 @@ class _GenesisPoseMixin:
             if envs_idx is None
             else self._nominal_links_mass[envs_idx]
         )
-        base_inertia = (
-            self._nominal_links_inertia
-            if envs_idx is None
-            else self._nominal_links_inertia[envs_idx]
-        )
         self._obj.set_links_mass(base_mass * scale_t, envs_idx=envs_idx)
-        self._obj.set_links_inertia(
-            base_inertia * scale_t.unsqueeze(-1).unsqueeze(-1), envs_idx=envs_idx
-        )
 
     def reset_nominal_physics(self) -> None:
         if not hasattr(self, "_obj") or self._obj is None:
@@ -62,7 +53,6 @@ class _GenesisPoseMixin:
             return
         if getattr(self, "_nominal_links_mass", None) is not None:
             self._obj.set_links_mass(self._nominal_links_mass)
-            self._obj.set_links_inertia(self._nominal_links_inertia)
         ones = th.ones(
             (self._obj.scene.n_envs, self._obj.n_links),
             dtype=th.float32,
