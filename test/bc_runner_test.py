@@ -1,3 +1,4 @@
+import copy
 import math
 from types import SimpleNamespace
 
@@ -316,3 +317,82 @@ def test_the_buffer_returns_the_executed_actions_and_rewards():
 
     assert batch["executed_actions"][:, 0, 0].tolist() == [0.0, 1.0]
     assert batch["rewards"][:, 0].tolist() == [10.0, 11.0]
+
+
+def test_cosine_lr_schedule_decays_to_floor():
+    runner = object.__new__(BehaviorCloningRunner)
+    runner.cfg_train = SimpleNamespace(
+        learning_rate=1e-3,
+        lr_schedule="cosine",
+        min_learning_rate=1e-4,
+    )
+    param = th.nn.Parameter(th.zeros(1))
+    runner._optimizer = th.optim.Adam([param], lr=1e-3)
+
+    runner._apply_lr_schedule(it=0, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(1e-3)
+
+    runner._apply_lr_schedule(it=50, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(5.5e-4)
+
+    runner._apply_lr_schedule(it=100, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+    # Constant schedule leaves optimizer lr untouched
+    runner.cfg_train.lr_schedule = "constant"
+    runner._optimizer.param_groups[0]["lr"] = 7e-4
+    runner._apply_lr_schedule(it=50, total_iters=101)
+    assert runner._optimizer.param_groups[0]["lr"] == pytest.approx(7e-4)
+
+
+def test_ema_updates_weights_syncs_bn_buffers_and_roundtrips_checkpoint(tmp_path):
+    model = th.nn.Sequential(th.nn.Conv2d(3, 4, kernel_size=1), th.nn.BatchNorm2d(4))
+    with th.no_grad():
+        model[0].weight.fill_(1.0)
+        model[0].bias.zero_()
+
+    runner = object.__new__(BehaviorCloningRunner)
+    runner.device = th.device("cpu")
+    runner.cfg_train = SimpleNamespace(ema_decay=0.9)
+    runner._policy = model
+    runner._ema_policy = copy.deepcopy(model).eval()
+    runner._ema_steps = 0
+    runner._optimizer = th.optim.Adam(model.parameters(), lr=1e-3)
+    runner._current_iter = 5
+    runner._best_model_score = (0.5, 1.0)
+    runner._best_model_iter = 5
+
+    # Run a forward pass in train mode so BatchNorm running stats move away from 0/1
+    model.train()
+    _ = model(th.full((4, 3, 4, 4), 2.0))
+    with th.no_grad():
+        model[0].weight.fill_(3.0)
+
+    runner._update_ema()
+
+    # Step 1 warmup decay = min(0.9, 2/11): ema weight moves between 1.0 and 3.0
+    ema_w = runner._ema_policy[0].weight.mean().item()
+    assert 1.0 < ema_w < 3.0
+    # BatchNorm running_mean / running_var are synced to the EMA copy
+    assert th.allclose(runner._ema_policy[1].running_mean, model[1].running_mean)
+    assert th.allclose(runner._ema_policy[1].running_var, model[1].running_var)
+    assert runner.get_inference_policy(th.device("cpu")) is runner._ema_policy
+
+    # Save & reload round-trip preserves both EMA (model_state_dict) and raw training weights
+    ckpt_path = tmp_path / "ema_ckpt.pt"
+    runner.save(ckpt_path)
+    ckpt = th.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert th.allclose(
+        ckpt["model_state_dict"]["0.weight"], runner._ema_policy[0].weight
+    )
+    assert th.allclose(ckpt["raw_model_state_dict"]["0.weight"], model[0].weight)
+    assert ckpt["ema_steps"] == 1
+
+    with th.no_grad():
+        runner._policy[0].weight.zero_()
+        runner._ema_policy[0].weight.zero_()
+    runner._ema_steps = 0
+    runner.load(ckpt_path)
+    assert runner._ema_steps == 1
+    assert runner._policy[0].weight.mean().item() == pytest.approx(3.0)
+    assert runner._ema_policy[0].weight.mean().item() == pytest.approx(ema_w)

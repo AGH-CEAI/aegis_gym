@@ -459,3 +459,20 @@ def test_the_default_bc_yaml_lists_every_field_of_the_bc_config():
 
     path = Path(__file__).parents[1] / "aegis_gym/config/defaults/bc.yaml"
     assert _yaml_vs_fields(BCCfg, yaml.safe_load(path.read_text())) == []
+
+
+def test_push_t_p3a_no_ft_preset_is_applied():
+    preset = (
+        Path(__file__).parent.parent / "aegis_gym/config/presets/push_t_p3a_no_ft.yaml"
+    )
+    cm.setup_config(argv=["", "--env", "push_t", "-a", "bc", "-c", str(preset)])
+    cfg = cm.get_config()
+    assert cfg.bc_cfg.lr_schedule == "cosine"
+    assert cfg.bc_cfg.min_learning_rate == pytest.approx(0.0001)
+    assert cfg.bc_cfg.ema_decay == pytest.approx(0.999)
+    assert cfg.bc_cfg.policy.state_obs == ["tcp_pose", "reference_offset"]
+    assert cfg.bc_cfg.policy.multimodal.fusion == "gpoe"
+    assert cfg.dr_cfg.image_aug.brightness_jitter == pytest.approx(0.55)
+    assert cfg.dr_cfg.image_aug.arm_distractors.prob == pytest.approx(0.5)
+    assert cfg.dr_cfg.object_color.enabled is True
+    assert cfg.env_cfg.env_specific_dict["goal_randomization"]["enabled"] is False
