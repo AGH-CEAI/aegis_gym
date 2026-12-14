@@ -1,0 +1,112 @@
+# Phase 1 pilot P3a (Fixed Target, A1 0.2 m/s):
+# - Base: p2_base (gPoE multimodal fusion, BatchNorm, latent_pose + expert_pose heads, DAgger mixing)
+# - N3: drop `contact_force` from `state_obs` (real free-space F/T noise ~2.2 N buries 0.8 N tee contact)
+# - N7: Cosine LR decay with positive floor (0.001 -> 0.0001) for online DAgger stability
+# - N8: EMA student weights (decay 0.999 with BatchNorm buffer sync)
+# - H-photometric: wider brightness/contrast/gamma DR covering real camera luminance (0.42-0.51)
+#   plus dark arm/cable distractors (`arm_distractors.prob: 0.5`) and per-episode tee color DR.
+# The env, rl and robot sections come from the teacher's ClearML task.
+bc:
+  num_steps_per_env: 24
+  learning_rate: 0.001
+  lr_schedule: "cosine"
+  min_learning_rate: 0.0001
+  ema_decay: 0.999
+  num_epochs: 3
+  num_mini_batches: 16
+  use_teacher_mixing: True
+  clip_teacher_actions: True
+  image_buffer_dtype: "uint8"
+  buffer_size: 500
+  policy:
+    encoder_type: "shared_cnn"
+    fusion_type: "attention_spatial"
+    use_pose_head: False
+    vision_encoder:
+      norm: "batch"
+    vision_encoder_spatial:
+      norm: "batch"
+    action_head_state_obs_dim: null
+    # N3: TCP pose + admittance reference offset only (no raw contact_force)
+    state_obs: ["tcp_pose", "reference_offset"]
+    action_head_hidden_dims: [256, 256, 128]
+    pose_head_hidden_dims: [64, 64]
+    latent_pose_loss_weight: 1.0
+    latent_pose_hidden_dims: [128]
+    latent_pose_frame: "world"
+    expert_pose_loss_weight: 0.5
+    expert_pose_modalities: ["camera_0", "camera_1", "camera_2"]
+    expert_pose_hidden_dims: [64]
+    multimodal:
+      fusion: "gpoe"
+      feature_dim: 128
+      latent_dim: 128
+      image_pooling: "attention"
+      state_hidden_dims: [512, 512]
+      gate_hidden_dim: 256
+      prior_expert: False
+      sample: True
+      kl_weight: 0.0
+      modality_dropout: 0.1
+
+env:
+  episode_length_s: 15.0
+  env_specific_dict:
+    goal_randomization:
+      enabled: False
+    tee_render_color: [0.5, 0.5, 0.5]
+    tee_color: [0.02, 0.02, 0.02]
+
+logger:
+  enable_policy_preview: True
+  policy_preview_interval: 100
+
+dr:
+  enabled: True
+  image_aug:
+    enabled: True
+    per_episode_aug: True
+    # H-photometric: wider range to cover darker, higher-contrast real robot frames (0.42-0.51)
+    brightness_jitter: 0.55
+    contrast_jitter: 0.40
+    gaussian_noise_std: 0.03
+    gamma_range: 0.35
+    channel_jitter: 0.08
+    blur_prob: 0.30
+    blur_kernel_size: 3
+    blur_sigma: 0.8
+    cutout:
+      prob: 0.3
+      min_size: 4
+      max_size: 12
+    arm_distractors:
+      prob: 0.5
+      count: 2
+      cameras: ["cam_scene"]
+      length: [0.04, 0.16]
+      offset: 0.03
+      width: [6, 14]
+      value: [0.0, 0.2]
+  object_color:
+    enabled: True
+    # Black and green real tees + random colors (20% uniform)
+    palette:
+      - [0.02, 0.02, 0.02]
+      - [0.08, 0.45, 0.18]
+    palette_prob: 0.8
+  pd_gains:
+    enabled: True
+    kp_noise: 0.10
+    kv_noise: 0.10
+  max_speed:
+    enabled: True
+    linear_speed_noise: 0.03
+    angular_speed_noise: 0.03
+  cameras_extrinsics:
+    enabled: True
+    scene_cam:
+      translation_std: 0.0
+      rotation_std_deg: 1.0
+    tool_cams:
+      translation_std: 0.001
+      rotation_std_deg: 0.6
