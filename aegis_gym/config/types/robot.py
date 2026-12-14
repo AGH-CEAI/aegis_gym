@@ -24,3 +24,16 @@ class RobotCfg(BaseCfg):
     admittance_max_step_lin: float = 0.004  # [m] per policy step
     admittance_max_offset_lin: float = 0.02  # [m]
     admittance_max_accel_lin: float = 0.0  # [m/s^2], 0 = off
+
+    # Simulated A1 admittance controller parameters (aegis_control/config/controllers/admittance.yaml)
+    admittance_mass: float = 5.0  # [kg]
+    admittance_stiffness: float = 500.0  # [N/m]
+    admittance_damping_ratio: float = 1.0
+    admittance_filter_coefficient: float = 0.1
+    # Effective TCP tracking lag behind the reference along its velocity [s] (measured ~43 ms on UR5e)
+    admittance_tracking_lag_s: float = 0.043
+    # Whether to feed clamped tracking error back into the spring (ROS 2 Humble quirk); off by default
+    # so the lag model is not cancelled by a saturated free-space spring offset.
+    admittance_humble_spring: bool = False
+    # Number of coupled admittance + physics substeps per policy step (must divide policy_dt / ctrl_dt)
+    admittance_substeps: int = 2

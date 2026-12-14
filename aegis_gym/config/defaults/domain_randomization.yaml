@@ -68,3 +68,23 @@ ft_sensor_impulses:
     # max 1.4 N. Per sensor axis [x, y, z]: Poisson rate, uniform magnitude, random sign.
     rate: [1.0, 1.0, 0.3]  # [1/s]
     magnitude_range: [0.2, 0.5]  # [N]
+ft_sensor_dynamics:
+    enabled: False
+    # Dynamic F/T disturbances during motion (cable drag/stiffness + correlated motion noise),
+    # fitted from real UR5e trajectories at 0.2 m/s (bx ~ 5 Ns/m, ky up to 22 N/m, resid ~ 1 N).
+    viscous_damping_range: [0.0, 6.0]  # [Ns/m]
+    cable_stiffness_range: [0.0, 20.0]  # [N/m]
+    motion_noise_std: [0.8, 0.8, 0.3]  # [N]
+    motion_noise_corr: 0.5
+admittance:
+    enabled: False
+    # Per-episode scaling of simulated A1 compliance and tracking lag.
+    mass_scale_range: [0.8, 1.2]
+    stiffness_scale_range: [0.7, 1.3]
+    damping_ratio_scale_range: [0.8, 1.2]
+    tracking_lag_s_range: [0.035, 0.055]  # [s]
+object_physics:
+    enabled: False
+    # Per-episode scaling of dynamic scene object friction and mass (e.g. Push-T tee).
+    friction_ratio_range: [0.5, 1.75]
+    mass_scale_range: [0.7, 1.4]
