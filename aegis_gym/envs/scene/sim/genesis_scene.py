@@ -51,6 +51,7 @@ class GenesisScene(BaseScene):
             RandomizationType.ADMITTANCE_DYNAMICS: self._rand_admittance_dynamics,
             RandomizationType.FT_SENSOR_BIAS: self._rand_ft_sensor_bias,
             RandomizationType.FT_SENSOR_DRIFT: self._rand_ft_sensor_drift,
+            RandomizationType.FT_SENSOR_DYNAMICS: self._rand_ft_sensor_dynamics,
         }
         self._cfg_env = cfg_env
         self._cfg_dr = cfg_dr
@@ -348,6 +349,7 @@ class GenesisScene(BaseScene):
         no_offset = th.zeros(self.num_envs, 6, device=self.device)
         self.manipulator.set_ft_residual_bias(no_offset)
         self.manipulator.set_ft_drift(rate=no_offset, walk_std=no_offset[0])
+        self.manipulator.reset_nominal_ft_dynamics()
         self.manipulator.reset_nominal_admittance()
 
     def add_preview_camera(
@@ -600,3 +602,26 @@ class GenesisScene(BaseScene):
             [*cfg.force_walk_std, *cfg.torque_walk_std], device=self.device
         )
         self.manipulator.set_ft_drift(rate, walk, envs_idx=envs_idx)
+
+    def _rand_ft_sensor_dynamics(self, envs_idx: th.Tensor) -> None:
+        cfg = self._cfg_dr.ft_sensor_dynamics
+        if not cfg.enabled:
+            return
+
+        n = len(envs_idx)
+        b_lo, b_hi = cfg.viscous_damping_range
+        k_lo, k_hi = cfg.cable_stiffness_range
+        viscous = b_lo + th.rand(n, 2, device=self.device) * (b_hi - b_lo)
+        # Cable pull can point in either direction along each axis
+        cable_mag = k_lo + th.rand(n, 2, device=self.device) * (k_hi - k_lo)
+        cable_sign = th.where(th.rand(n, 2, device=self.device) < 0.5, -1.0, 1.0)
+        noise_std = th.tensor(
+            cfg.motion_noise_std, dtype=th.float32, device=self.device
+        )
+        self.manipulator.set_ft_dynamics(
+            viscous_damping=viscous,
+            cable_stiffness=cable_mag * cable_sign,
+            motion_noise_std=noise_std,
+            motion_noise_corr=cfg.motion_noise_corr,
+            envs_idx=envs_idx,
+        )

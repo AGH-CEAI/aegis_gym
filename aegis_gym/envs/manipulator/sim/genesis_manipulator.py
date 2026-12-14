@@ -94,6 +94,22 @@ class GenesisManipulator(BaseManipulator):
         self._ft_drift_rate = th.zeros_like(self._ft_drift)
         self._ft_drift_walk = th.zeros(6, dtype=th.float32, device=self.device)
         self._ft_drift_step = -1
+        # Optional dynamic F/T disturbances during motion (cable drag/stiffness + motion noise)
+        self._ft_viscous_damping = th.zeros(
+            (num_envs, 2), dtype=th.float32, device=self.device
+        )
+        self._ft_cable_stiffness = th.zeros(
+            (num_envs, 2), dtype=th.float32, device=self.device
+        )
+        self._ft_cable_anchor = th.zeros(
+            (num_envs, 2), dtype=th.float32, device=self.device
+        )
+        self._ft_motion_noise_std = th.zeros(3, dtype=th.float32, device=self.device)
+        self._ft_motion_noise_corr = 0.0
+        self._ft_motion_noise = th.zeros(
+            (num_envs, 3), dtype=th.float32, device=self.device
+        )
+        self._ft_motion_noise_step = -1
 
         cfg_noise = cfg_dr.ft_sensor_noise if cfg_dr.enabled else None
         self._ft_noise_std: th.Tensor | None = None
@@ -887,6 +903,7 @@ class GenesisManipulator(BaseManipulator):
     def set_ft_bias(self) -> None:
         self._admittance.deactivate()
         self._ft_drift.zero_()
+        self._ft_cable_anchor = self.get_tcp_position()[:, :2].detach().clone()
         self._ft_bias = self.get_ft_wrench_raw().detach().clone()
         self.note_ft_bias_pose()
 
@@ -905,6 +922,7 @@ class GenesisManipulator(BaseManipulator):
             self._ft_bias = th.zeros_like(raw)
         self._ft_bias[mask] = raw[mask]
         self._ft_drift[mask] = 0.0
+        self._ft_cable_anchor[mask] = self.get_tcp_position()[mask, :2].detach()
         self.note_ft_bias_pose(mask=mask)
 
     def clear_ft_bias(self) -> None:
@@ -958,17 +976,90 @@ class GenesisManipulator(BaseManipulator):
         acc = th.where(
             self._teleported_since_step()[:, None, None], 0.0, self._tool_com_acc
         )
-        load = -self._gravity_link_masses.unsqueeze(-1) * acc
+        masses = self._gravity_link_masses
+        if self._ft_payload_mass is not None:
+            urdf_total = th.clamp(masses.sum(dim=1, keepdim=True), min=1e-6)
+            masses = masses * (self._ft_payload_mass / urdf_total)
+        load = -masses.unsqueeze(-1) * acc
         lever = com_pos - self._ft_link.get_pos().unsqueeze(1)
         return th.cat(
             [load.sum(dim=1), th.linalg.cross(lever, load, dim=-1).sum(dim=1)], dim=-1
         )
+
+    def set_ft_dynamics(
+        self,
+        viscous_damping: th.Tensor,
+        cable_stiffness: th.Tensor,
+        motion_noise_std: th.Tensor,
+        motion_noise_corr: float,
+        envs_idx: th.Tensor | None = None,
+    ) -> None:
+        """Sets per-env dynamic F/T disturbances during motion (cable drag/stiffness + noise)."""
+        idx = (
+            envs_idx
+            if envs_idx is not None
+            else th.arange(self._num_envs, device=self.device)
+        )
+        self._ft_viscous_damping[idx] = viscous_damping.to(
+            dtype=th.float32, device=self.device
+        ).reshape(len(idx), 2)
+        self._ft_cable_stiffness[idx] = cable_stiffness.to(
+            dtype=th.float32, device=self.device
+        ).reshape(len(idx), 2)
+        self._ft_cable_anchor[idx] = self.get_tcp_position()[idx, :2].detach()
+        self._ft_motion_noise_std = motion_noise_std.to(
+            dtype=th.float32, device=self.device
+        ).reshape(3)
+        self._ft_motion_noise_corr = float(motion_noise_corr)
+        self._ft_motion_noise[idx] = 0.0
+
+    def reset_nominal_ft_dynamics(self) -> None:
+        self._ft_viscous_damping.zero_()
+        self._ft_cable_stiffness.zero_()
+        self._ft_motion_noise_std.zero_()
+        self._ft_motion_noise_corr = 0.0
+        self._ft_motion_noise.zero_()
+
+    def _dynamic_disturbance_wrench_world(self) -> th.Tensor:
+        """World-frame F/T disturbances from cable drag, cable pull, and motion-induced noise."""
+        has_drag = bool(self._ft_viscous_damping.any())
+        has_cable = bool(self._ft_cable_stiffness.any())
+        has_noise = bool(self._ft_motion_noise_std.any())
+        if not (has_drag or has_cable or has_noise):
+            return th.zeros((self._num_envs, 6), dtype=th.float32, device=self.device)
+
+        force = th.zeros((self._num_envs, 3), dtype=th.float32, device=self.device)
+        tcp_vel = self._ee_link.get_vel()
+        if has_drag:
+            force[:, :2] = force[:, :2] - self._ft_viscous_damping * tcp_vel[:, :2]
+        if has_cable:
+            disp = self.get_tcp_position()[:, :2] - self._ft_cable_anchor
+            force[:, :2] = force[:, :2] - self._ft_cable_stiffness * disp
+        if has_noise:
+            step = self._gs_scene.sim.cur_step_global
+            if step != self._ft_motion_noise_step:
+                fresh = th.randn_like(self._ft_motion_noise) * self._ft_motion_noise_std
+                rho = self._ft_motion_noise_corr
+                self._ft_motion_noise = (
+                    rho * self._ft_motion_noise
+                    + math.sqrt(max(1.0 - rho * rho, 0.0)) * fresh
+                )
+                self._ft_motion_noise_step = step
+            speed_scale = th.clamp(
+                th.linalg.vector_norm(tcp_vel[:, :2], dim=-1, keepdim=True) / 0.10,
+                max=1.0,
+            )
+            force = force + self._ft_motion_noise * speed_scale
+
+        force = th.where(self._teleported_since_step().unsqueeze(-1), 0.0, force)
+        return th.cat([force, th.zeros_like(force)], dim=-1)
 
     def get_ft_wrench_raw(self) -> th.Tensor:
         """Simulation only: the modelled wrench before the software tare."""
         wrench_world = self._contact_wrench_world() + self._gravity_wrench_world()
         if self._FT_TOOL_INERTIA:
             wrench_world = wrench_world + self._inertial_wrench_world()
+        wrench_world = wrench_world + self._dynamic_disturbance_wrench_world()
 
         quat = self.get_ft_frame_quat()  # [num_envs, 4], WXYZ
         quat_conj = quat * th.tensor(
