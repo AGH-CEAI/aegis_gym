@@ -255,9 +255,23 @@ class BaseManipulator(ABC):
         com = self._ft_payload_com.expand_as(force)
         return th.cat([force, th.linalg.cross(com, force, dim=-1)], dim=-1)
 
-    def note_ft_bias_pose(self) -> None:
-        """Records the payload's weight at the moment of taring."""
-        self._ft_gravity_at_bias = self.get_ft_wrench_gravity()
+    def note_ft_bias_pose(self, mask: th.Tensor | None = None) -> None:
+        """Records the payload's weight at the moment of taring.
+
+        When `mask` ([num_envs] bool) is given, updates only the masked environments so per-env
+        tares (e.g. entering admittance mode after a partial reset) stay aligned with
+        `get_ft_wrench_compensated()`.
+        """
+        gravity = self.get_ft_wrench_gravity()
+        if gravity is None:
+            return
+        if mask is None:
+            self._ft_gravity_at_bias = gravity.detach().clone()
+            return
+        if self._ft_gravity_at_bias is None:
+            self._ft_gravity_at_bias = gravity.detach().clone()
+        else:
+            self._ft_gravity_at_bias[mask] = gravity[mask].detach()
 
     def get_ft_wrench_compensated(self) -> th.Tensor:
         """The measurement with the payload's weight modelled out, [num_envs, 6]."""

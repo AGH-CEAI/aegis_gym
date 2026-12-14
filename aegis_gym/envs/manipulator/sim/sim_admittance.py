@@ -78,6 +78,39 @@ class SimAdmittance:
         self.force = th.zeros(num_envs, 3, device=device)
         self.vel_memory = th.zeros(num_envs, 3, device=device)
         self.last_step = th.zeros(num_envs, 3, device=device)
+        self.mass = th.full((num_envs, 1), self.params.mass, device=device)
+        self.stiffness = th.full((num_envs, 1), self.params.stiffness, device=device)
+        self.damping = th.full((num_envs, 1), self.params.damping, device=device)
+
+    def set_dynamics(
+        self,
+        mass: th.Tensor,
+        stiffness: th.Tensor,
+        damping_ratio: th.Tensor,
+        envs_idx: th.Tensor | None = None,
+    ) -> None:
+        """Sets per-env spring mass [kg], stiffness [N/m], and damping ratio (for DR)."""
+        m = mass.reshape(-1, 1).to(dtype=self.mass.dtype, device=self.mass.device)
+        k = stiffness.reshape(-1, 1).to(
+            dtype=self.stiffness.dtype, device=self.stiffness.device
+        )
+        zeta = damping_ratio.reshape(-1, 1).to(
+            dtype=self.damping.dtype, device=self.damping.device
+        )
+        d = 2.0 * zeta * th.sqrt(th.clamp(m * k, min=1e-12))
+        if envs_idx is None:
+            self.mass[:] = m
+            self.stiffness[:] = k
+            self.damping[:] = d
+        else:
+            self.mass[envs_idx] = m
+            self.stiffness[envs_idx] = k
+            self.damping[envs_idx] = d
+
+    def reset_nominal_dynamics(self) -> None:
+        self.mass.fill_(self.params.mass)
+        self.stiffness.fill_(self.params.stiffness)
+        self.damping.fill_(self.params.damping)
 
     def deactivate(self, envs_idx: th.Tensor | None = None) -> None:
         if envs_idx is None:
@@ -160,8 +193,10 @@ class SimAdmittance:
             self.force = self.force + alpha * (force - self.force)
             displacement = self.offset + error
             acc = (
-                self.force - p.damping * self.offset_vel - p.stiffness * displacement
-            ) / p.mass
+                self.force
+                - self.damping * self.offset_vel
+                - self.stiffness * displacement
+            ) / self.mass
             self.offset_vel = self.offset_vel + h * acc
             self.offset = self.offset + h * self.offset_vel
             self._limit_offset()
