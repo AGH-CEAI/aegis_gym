@@ -52,6 +52,7 @@ class GenesisScene(BaseScene):
             RandomizationType.FT_SENSOR_BIAS: self._rand_ft_sensor_bias,
             RandomizationType.FT_SENSOR_DRIFT: self._rand_ft_sensor_drift,
             RandomizationType.FT_SENSOR_DYNAMICS: self._rand_ft_sensor_dynamics,
+            RandomizationType.OBJECT_PHYSICS: self._rand_object_physics,
         }
         self._cfg_env = cfg_env
         self._cfg_dr = cfg_dr
@@ -351,6 +352,9 @@ class GenesisScene(BaseScene):
         self.manipulator.set_ft_drift(rate=no_offset, walk_std=no_offset[0])
         self.manipulator.reset_nominal_ft_dynamics()
         self.manipulator.reset_nominal_admittance()
+        for obj in self._entity_registry.values():
+            if hasattr(obj, "reset_nominal_physics"):
+                obj.reset_nominal_physics()
 
     def add_preview_camera(
         self, pos: tuple[float, float, float], lookat: tuple[float, float, float]
@@ -625,3 +629,21 @@ class GenesisScene(BaseScene):
             motion_noise_corr=cfg.motion_noise_corr,
             envs_idx=envs_idx,
         )
+
+    def _rand_object_physics(self, envs_idx: th.Tensor) -> None:
+        cfg = self._cfg_dr.object_physics
+        if not cfg.enabled:
+            return
+
+        n = len(envs_idx)
+        f_lo, f_hi = cfg.friction_ratio_range
+        m_lo, m_hi = cfg.mass_scale_range
+        for obj in self._entity_registry.values():
+            if obj.properties.fixed or not obj.properties.collision:
+                continue
+            if not hasattr(obj, "set_friction_ratio"):
+                continue
+            friction_ratio = f_lo + th.rand(n, device=self.device) * (f_hi - f_lo)
+            mass_scale = m_lo + th.rand(n, device=self.device) * (m_hi - m_lo)
+            obj.set_friction_ratio(friction_ratio, envs_idx=envs_idx)
+            obj.set_mass_scale(mass_scale, envs_idx=envs_idx)
