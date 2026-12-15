@@ -1173,18 +1173,6 @@ class GenesisManipulator(BaseManipulator):
             return self._tracked_contacts[obj_id][1] & ~self._teleported_since_step()
         return self._query_contacts_with_now(obj)
 
-    def get_contacts_with(self, obj) -> th.Tensor:
-        """Simulation only: [num_envs] bool, a robot link touched the sim object `obj` in the last
-        physics step."""
-        contacts = self._robot_entity.get_contacts(
-            with_entity=obj.entity, is_padded=True
-        )
-        valid = contacts["valid_mask"]
-        if valid.numel() == 0:
-            return th.zeros(self._num_envs, dtype=th.bool, device=self.device)
-        # the contacts of a teleported env are from before the teleport
-        return valid.any(dim=-1) & ~self._teleported_since_step()
-
     def get_ft_frame_quat(self) -> th.Tensor:
         """World orientation [num_envs, 4] (WXYZ) of the frame `get_ft_wrench()` reports
         in: `tool_mount_link` rotated by `_FT_OUTPUT_YAW_DEG` about its Z."""
