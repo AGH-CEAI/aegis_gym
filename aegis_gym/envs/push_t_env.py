@@ -186,6 +186,9 @@ class PushTEnv(BaseEnv):
                 "tcp_approach": 1.0,
                 # one-off bonus when the tee reaches the goal
                 "success_bonus": 10.0,
+                # ||a_t - a_t-1||^2 of the policy's (clipped) actions, an episode's first step excluded; a
+                # negative scale penalizes chattering, bang-bang actions (CAPS-like temporal smoothness)
+                "action_rate": 0.0,
             },
             "success_intersection_thresh": 0.90,
             "terminate_on_success": True,
@@ -493,6 +496,8 @@ class PushTEnv(BaseEnv):
         self.last_tcp_dist = th.zeros_like(self.pose_dist)
         self.success_buf = th.zeros(self.num_envs, dtype=th.bool, device=self.device)
         self.tee_off_table_buf = th.zeros_like(self.success_buf)
+        self.actions = th.zeros(self.num_envs, 2, device=self.device, dtype=th.float32)
+        self.last_actions = th.zeros_like(self.actions)
 
         self.extras = {}
         self.extras["observations"] = {}
@@ -637,6 +642,7 @@ class PushTEnv(BaseEnv):
         self.episode_length_buf += 1
 
         actions = th.clamp(actions, min=-1.0, max=1.0)
+        self.actions = actions
         if self.control == "admittance":
             tcp_delta = self._planar_action_to_tcp_delta(actions)
             self._scene.pre_step()
@@ -664,6 +670,7 @@ class PushTEnv(BaseEnv):
 
         self.last_pose_dist = self.pose_dist.clone()
         self.last_tcp_dist = self.tcp_dist.clone()
+        self.last_actions = actions.clone()
 
         # check env termination (Sets the self.reset_buf)
         env_reset_idx = self._is_episode_complete()
@@ -937,6 +944,11 @@ class PushTEnv(BaseEnv):
             q = (local - c).abs() - h
             dists.append(th.linalg.vector_norm(th.clamp(q, min=0.0), dim=-1))
         return th.stack(dists, dim=-1).min(dim=-1).values
+
+    def _reward_action_rate(self) -> th.Tensor:
+        change = ((self.actions - self.last_actions) ** 2).sum(dim=-1)
+        # no previous action at an episode's first step
+        return th.where(self.episode_length_buf > 1, change, th.zeros_like(change))
 
     def _reward_success_bonus(self) -> th.Tensor:
         # divided by dt, so the scale is the bonus value of a single successful step

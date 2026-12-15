@@ -328,3 +328,28 @@ def test_the_tcp_start_is_randomized_away_from_the_tee_in_training_only():
         _tees(4, 0.8, 0.3), seeded=False
     )
     assert (off[:, :2] == th.tensor([0.2, 0.0])).all()
+
+
+def test_the_action_rate_reward_is_the_action_change_from_the_second_step_on():
+    env = _stepping_env(success=[False] * NUM_ENVS, off_table=[False] * NUM_ENVS)
+    env.reward_functions = {"action_rate": env._reward_action_rate}
+    env.reward_scales = {"action_rate": -1.0}
+    env.episode_sums = {"action_rate": th.zeros(NUM_ENVS)}
+    env.last_actions = th.zeros(NUM_ENVS, 2)
+    first = th.tensor([[1.0, 0.0], [0.5, 0.5], [-1.0, 1.0]])
+    # clipped to the env's [-1, 1] before the change is taken
+    second = th.tensor([[-1.0, 0.0], [0.5, 0.5], [-2.0, 0.0]])
+
+    _, reward, *_ = env._step(first)
+    # the episode's first step: no previous action, though the actions are large
+    assert reward.tolist() == [0.0, 0.0, 0.0]
+
+    _, reward, *_ = env._step(second)
+    assert reward.tolist() == pytest.approx([-4.0, 0.0, -1.0])
+    assert env.last_actions.tolist() == [[-1.0, 0.0], [0.5, 0.5], [-1.0, 0.0]]
+
+
+def test_the_action_rate_reward_is_off_by_default():
+    assert (
+        PushTEnv.get_default_env_specific_dict()["reward_scales"]["action_rate"] == 0.0
+    )
