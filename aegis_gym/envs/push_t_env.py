@@ -127,6 +127,11 @@ class PushTEnv(BaseEnv):
         )
 
         self.reward_scales = env_dict["reward_scales"]
+        self.tee_contact_productive = env_dict["tee_contact_productive"]
+        self.track_tee_contact = env_dict["log_tee_contact"] or any(
+            self.reward_scales.get(name, 0.0) != 0.0
+            for name in ("tee_contact", "tee_contact_break")
+        )
 
         self.success_thresh = env_dict["success_intersection_thresh"]
         self.pose_dist_scale = env_dict["pose_dist_scale"]
@@ -189,7 +194,17 @@ class PushTEnv(BaseEnv):
                 # ||a_t - a_t-1||^2 of the policy's (clipped) actions, an episode's first step excluded; a
                 # negative scale penalizes chattering, bang-bang actions (CAPS-like temporal smoothness)
                 "action_rate": 0.0,
+                # the robot touching the tee (`tee_contact`, any physics substep of the policy step), while the
+                # tee isn't at the goal: a positive scale rewards keeping the contact while pushing
+                "tee_contact": 0.0,
+                # the contact of the last step lost in this one (an episode's first step excluded): a negative
+                # scale penalizes the touch-and-retreat "kiting"
+                "tee_contact_break": 0.0,
             },
+            # `tee_contact` paid only in the steps that bring the tee closer to the goal
+            "tee_contact_productive": False,
+            # the episodes' contact share and breaks in the episode metrics, also without the contact rewards
+            "log_tee_contact": False,
             "success_intersection_thresh": 0.90,
             "terminate_on_success": True,
             # [m] scale of the distances in the progress rewards
@@ -498,6 +513,10 @@ class PushTEnv(BaseEnv):
         self.tee_off_table_buf = th.zeros_like(self.success_buf)
         self.actions = th.zeros(self.num_envs, 2, device=self.device, dtype=th.float32)
         self.last_actions = th.zeros_like(self.actions)
+        self.tee_contact = th.zeros_like(self.success_buf)
+        self.last_tee_contact = th.zeros_like(self.success_buf)
+        self.tee_contact_steps = th.zeros_like(self.pose_dist)
+        self.tee_contact_breaks = th.zeros_like(self.pose_dist)
 
         self.extras = {}
         self.extras["observations"] = {}
@@ -520,6 +539,7 @@ class PushTEnv(BaseEnv):
         """
         if len(envs_idx) == 0:
             return
+        episode_steps = self.episode_length_buf[envs_idx].clamp(min=1)
         self.episode_length_buf[envs_idx] = 0
 
         randomize_domain = self._is_domain_randomized() and seeds is None
@@ -546,6 +566,17 @@ class PushTEnv(BaseEnv):
             "final_coverage": self.intersection_ratio[envs_idx],
             "final_pose_dist_cm": 100 * self.pose_dist[envs_idx],
         }
+        if self.track_tee_contact:
+            self.extras["episode"]["tee_contact_share"] = (
+                self.tee_contact_steps[envs_idx] / episode_steps
+            )
+            self.extras["episode"]["tee_contact_breaks"] = self.tee_contact_breaks[
+                envs_idx
+            ]
+            self.tee_contact_steps[envs_idx] = 0.0
+            self.tee_contact_breaks[envs_idx] = 0.0
+            self.tee_contact[envs_idx] = False
+            self.last_tee_contact[envs_idx] = False
         self.success_buf[envs_idx] = False
         self.tee_off_table_buf[envs_idx] = False
         for key in self.episode_sums:
@@ -656,6 +687,9 @@ class PushTEnv(BaseEnv):
 
         self.intersection_ratio = self._tee_projection_to_goal_intersection()
         self.success_buf = self.intersection_ratio >= self.success_thresh
+        # the sim only: a real robot env (e.g. a student under its teacher's config) keeps no contact
+        if self.track_tee_contact and hasattr(self.manipulator, "get_contacts_with"):
+            self._update_tee_contact()
         # copies, the buffers are cleared in place by the reset below
         self.extras["success"] = self.success_buf.clone()
         self.pose_dist = self._tee_to_goal_pose_distance()
@@ -671,6 +705,8 @@ class PushTEnv(BaseEnv):
         self.last_pose_dist = self.pose_dist.clone()
         self.last_tcp_dist = self.tcp_dist.clone()
         self.last_actions = actions.clone()
+        if self.track_tee_contact:
+            self.last_tee_contact = self.tee_contact.clone()
 
         # check env termination (Sets the self.reset_buf)
         env_reset_idx = self._is_episode_complete()
@@ -949,6 +985,24 @@ class PushTEnv(BaseEnv):
         change = ((self.actions - self.last_actions) ** 2).sum(dim=-1)
         # no previous action at an episode's first step
         return th.where(self.episode_length_buf > 1, change, th.zeros_like(change))
+
+    def _update_tee_contact(self) -> None:
+        self.tee_contact = self.manipulator.get_contacts_with(self.object).bool()
+        broken = (
+            self.last_tee_contact & ~self.tee_contact & (self.episode_length_buf > 1)
+        )
+        self.tee_contact_steps += self.tee_contact.float()
+        self.tee_contact_breaks += broken.float()
+
+    def _reward_tee_contact(self) -> th.Tensor:
+        paid = self.tee_contact & ~self.success_buf
+        if self.tee_contact_productive:
+            paid = paid & (self.pose_dist < self.last_pose_dist)
+        return paid.float()
+
+    def _reward_tee_contact_break(self) -> th.Tensor:
+        broken = self.last_tee_contact & ~self.tee_contact
+        return (broken & (self.episode_length_buf > 1)).float()
 
     def _reward_success_bonus(self) -> th.Tensor:
         # divided by dt, so the scale is the bonus value of a single successful step

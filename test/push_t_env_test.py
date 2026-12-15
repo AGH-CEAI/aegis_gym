@@ -35,6 +35,7 @@ def _stepping_env(success: list[bool], off_table: list[bool]) -> PushTEnv:
     env.success_thresh = 0.9
     env.terminate_on_success = True
     env.reward_functions, env.reward_scales, env.episode_sums = {}, {}, {}
+    env.track_tee_contact = False
     env.extras = {"observations": {}}
     env.manipulator = SimpleNamespace(ctrl_apply_vel_action=lambda *a, **kw: None)
     env._planar_action_to_tcp_twist = lambda actions: actions
@@ -134,6 +135,7 @@ def test_push_t_reset_reports_the_ended_episodes_metrics():
     env._tcp_to_tee_footprint_distance = lambda: th.zeros(NUM_ENVS)
     env.last_pose_dist, env.last_tcp_dist = th.zeros(NUM_ENVS), th.zeros(NUM_ENVS)
     env.episode_sums, env.extras = {}, {}
+    env.track_tee_contact = False
     # the last step of the ended episodes (envs 0 and 1)
     env.success_buf = th.tensor([True, False, False])
     env.tee_off_table_buf = th.tensor([False, True, False])
@@ -353,3 +355,91 @@ def test_the_action_rate_reward_is_off_by_default():
     assert (
         PushTEnv.get_default_env_specific_dict()["reward_scales"]["action_rate"] == 0.0
     )
+
+
+def _contact_env(contacts: list[list[bool]], productive: bool = False) -> PushTEnv:
+    """The stepping env with the contact rewards on, the robot touching the tee as given per step."""
+    env = _stepping_env(success=[False] * NUM_ENVS, off_table=[False] * NUM_ENVS)
+    env.track_tee_contact, env.tee_contact_productive = True, productive
+    env.object = object()
+    steps = iter(contacts)
+    env.manipulator.get_contacts_with = lambda obj: th.tensor(next(steps))
+    env.tee_contact = th.zeros(NUM_ENVS, dtype=th.bool)
+    env.last_tee_contact = th.zeros(NUM_ENVS, dtype=th.bool)
+    env.tee_contact_steps, env.tee_contact_breaks = (
+        th.zeros(NUM_ENVS),
+        th.zeros(NUM_ENVS),
+    )
+    return env
+
+
+def _with_rewards(env: PushTEnv, scales: dict[str, float]) -> PushTEnv:
+    env.reward_scales = scales
+    env.reward_functions = {name: getattr(env, "_reward_" + name) for name in scales}
+    env.episode_sums = {name: th.zeros(NUM_ENVS) for name in scales}
+    return env
+
+
+def test_the_tee_contact_reward_is_paid_per_step_of_contact():
+    env = _with_rewards(
+        _contact_env([[True, False, True], [True, True, False]]), {"tee_contact": 2.0}
+    )
+
+    rewards = [env._step(th.zeros(NUM_ENVS, 2))[1].tolist() for _ in range(2)]
+
+    assert rewards == [[2.0, 0.0, 2.0], [2.0, 2.0, 0.0]]
+    assert env.tee_contact_steps.tolist() == [2.0, 1.0, 1.0]
+
+
+def test_the_tee_contact_reward_isnt_paid_with_the_tee_at_the_goal():
+    env = _with_rewards(_contact_env([[True, True, True]]), {"tee_contact": 1.0})
+    env.terminate_on_success = False
+    env._tee_projection_to_goal_intersection = lambda: th.tensor([1.0, 0.0, 0.0])
+
+    _, reward, *_ = env._step(th.zeros(NUM_ENVS, 2))
+
+    assert reward.tolist() == [0.0, 1.0, 1.0]
+
+
+def test_the_productive_tee_contact_is_paid_only_while_the_tee_gets_closer_to_the_goal():
+    env = _with_rewards(
+        _contact_env([[True, True, False]], productive=True), {"tee_contact": 1.0}
+    )
+    env.last_pose_dist = th.tensor([0.10, 0.10, 0.10])
+    env._tee_to_goal_pose_distance = lambda: th.tensor([0.09, 0.11, 0.09])
+
+    _, reward, *_ = env._step(th.zeros(NUM_ENVS, 2))
+
+    # env 1 pushes the tee away, env 2 gets closer without the contact
+    assert reward.tolist() == [1.0, 0.0, 0.0]
+
+
+def test_the_tee_contact_break_is_the_contact_lost_from_the_second_step_on():
+    # step 1: env 0 touches; step 2: env 0 loses it, env 1 touches; step 3: env 1 loses it
+    contacts = [[True, False, False], [False, True, False], [False, False, False]]
+    env = _with_rewards(_contact_env(contacts), {"tee_contact_break": -1.0})
+
+    rewards = [env._step(th.zeros(NUM_ENVS, 2))[1].tolist() for _ in range(3)]
+
+    assert rewards == [[0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
+    assert env.tee_contact_breaks.tolist() == [1.0, 1.0, 0.0]
+
+
+def test_the_contact_rewards_are_off_by_default():
+    defaults = PushTEnv.get_default_env_specific_dict()
+    assert defaults["reward_scales"]["tee_contact"] == 0.0
+    assert defaults["reward_scales"]["tee_contact_break"] == 0.0
+    assert defaults["tee_contact_productive"] is False
+    assert defaults["log_tee_contact"] is False
+
+
+def test_the_contact_rewards_are_zero_without_the_sim_contacts():
+    # e.g. a student on the real robot under its teacher's config: the manipulator has no contact query
+    env = _with_rewards(
+        _contact_env([]), {"tee_contact": 1.0, "tee_contact_break": -1.0}
+    )
+    del env.manipulator.get_contacts_with
+
+    _, reward, *_ = env._step(th.zeros(NUM_ENVS, 2))
+
+    assert reward.tolist() == [0.0, 0.0, 0.0]
