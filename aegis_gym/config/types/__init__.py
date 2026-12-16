@@ -10,14 +10,17 @@ from .bc import (
 )
 from .debug import DebugCfg
 from .domain_randomization import (
+    AdmittanceDRCfg,
     CameraFovValueCfg,
     CameraPoseCfg,
     CamerasExtrinsicsCfg,
     CamerasFovCfg,
     CutoutCfg,
     DomainRandomizationCfg,
+    FtSensorDynamicsCfg,
     ImageAugCfg,
     MaxSpeedCfg,
+    ObjectPhysicsDRCfg,
     PDGainCfg,
 )
 from .enum_types import (
@@ -51,6 +54,7 @@ __all__ = [
     "IMAGE_MODALITIES",
     "POLICY_PREVIEW_SEEDS",
     "ActorCfg",
+    "AdmittanceDRCfg",
     "Algorithm",
     "AlgorithmCfg",
     "BCCfg",
@@ -73,6 +77,7 @@ __all__ = [
     "DomainRandomizationCfg",
     "EnvCfg",
     "ExpConfig",
+    "FtSensorDynamicsCfg",
     "FusionCfg",
     "ImageAugCfg",
     "LoggerCfg",
@@ -80,6 +85,7 @@ __all__ = [
     "MemoryCfg",
     "Modality",
     "MultimodalCfg",
+    "ObjectPhysicsDRCfg",
     "PDGainCfg",
     "PolicyBCCfg",
     "PolicyCfg",

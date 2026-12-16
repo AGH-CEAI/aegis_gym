@@ -23,3 +23,10 @@ ft_payload_com: [0.0007, 0.0003, 0.0591]
 admittance_max_step_lin: 0.004
 admittance_max_offset_lin: 0.02
 admittance_max_accel_lin: 0.0
+admittance_mass: 5.0
+admittance_stiffness: 500.0
+admittance_damping_ratio: 1.0
+admittance_filter_coefficient: 0.1
+admittance_tracking_lag_s: 0.055
+admittance_humble_spring: False
+admittance_substeps: 2

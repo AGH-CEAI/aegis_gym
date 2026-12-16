@@ -17,8 +17,11 @@ from ..objects.base_objects import BaseObject, ObjectProperties, ObjectType
 class RandomizationType(StrEnum):
     MANIPULATOR_PD_GAINS = auto()
     MANIPULATOR_MAX_SPEED = auto()
+    ADMITTANCE_DYNAMICS = auto()
     FT_SENSOR_BIAS = auto()
     FT_SENSOR_DRIFT = auto()
+    FT_SENSOR_DYNAMICS = auto()
+    OBJECT_PHYSICS = auto()
     CAMERAS_EXTRINSICS = auto()
     SCENE_LIGHTING = auto()
 

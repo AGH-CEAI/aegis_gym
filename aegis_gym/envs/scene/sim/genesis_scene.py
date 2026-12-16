@@ -50,11 +50,15 @@ class GenesisScene(BaseScene):
             RandomizationType.CAMERAS_EXTRINSICS: self._rand_cameras_extrinsics,
             RandomizationType.MANIPULATOR_MAX_SPEED: self._rand_manipulator_max_speed,
             RandomizationType.MANIPULATOR_PD_GAINS: self._rand_manipulator_pd_gains,
+            RandomizationType.ADMITTANCE_DYNAMICS: self._rand_admittance_dynamics,
             RandomizationType.FT_SENSOR_BIAS: self._rand_ft_sensor_bias,
             RandomizationType.FT_SENSOR_DRIFT: self._rand_ft_sensor_drift,
+            RandomizationType.FT_SENSOR_DYNAMICS: self._rand_ft_sensor_dynamics,
+            RandomizationType.OBJECT_PHYSICS: self._rand_object_physics,
         }
         self._cfg_env = cfg_env
         self._cfg_dr = cfg_dr
+        self._cfg_robot = cfg.robot_cfg
         self._extract_config()
 
         match cfg.args.algorithm:
@@ -102,6 +106,15 @@ class GenesisScene(BaseScene):
             f"multiple of the control time step ({self.ctrl_dt} s), got {substeps}."
         )
         self.sim_substeps = int(substeps)
+        self.admittance_substeps = int(self._cfg_robot.admittance_substeps)
+        if (
+            self.admittance_substeps < 1
+            or self.sim_substeps % self.admittance_substeps != 0
+        ):
+            raise ValueError(
+                f"admittance_substeps ({self.admittance_substeps}) must be a positive divisor "
+                f"of sim_substeps ({self.sim_substeps})."
+            )
         self.max_episode_length = math.ceil(
             self._cfg_env.episode_length_s / self.policy_dt
         )
@@ -147,8 +160,8 @@ class GenesisScene(BaseScene):
             get_logger("GenesisScene").info(f"RigidOptions overrides: {rigid_contact}")
         return gs.Scene(
             sim_options=gs.options.SimOptions(
-                dt=self.policy_dt,
-                substeps=self.sim_substeps,
+                dt=self.policy_dt / self.admittance_substeps,
+                substeps=self.sim_substeps // self.admittance_substeps,
             ),
             rigid_options=gs.options.RigidOptions(
                 dt=self.ctrl_dt,
@@ -347,6 +360,11 @@ class GenesisScene(BaseScene):
         no_offset = th.zeros(self.num_envs, 6, device=self.device)
         self.manipulator.set_ft_residual_bias(no_offset)
         self.manipulator.set_ft_drift(rate=no_offset, walk_std=no_offset[0])
+        self.manipulator.reset_nominal_ft_dynamics()
+        self.manipulator.reset_nominal_admittance()
+        for obj in self._entity_registry.values():
+            if hasattr(obj, "reset_nominal_physics"):
+                obj.reset_nominal_physics()
 
     def add_preview_camera(
         self, pos: tuple[float, float, float], lookat: tuple[float, float, float]
@@ -422,6 +440,8 @@ class GenesisScene(BaseScene):
             max_linear_speed=self._max_linear_speed,
             max_angular_speed=self._max_angular_speed,
             device=self.device,
+            admittance_substeps=self.admittance_substeps,
+            obs_lead_s=self._cfg_env.obs_lead_s,
         )
 
     def _build(self) -> None:
@@ -446,7 +466,11 @@ class GenesisScene(BaseScene):
         pass
 
     def step(self) -> None:
-        self.gs_scene.step()
+        if self.manipulator.has_pending_admittance_step():
+            self.manipulator.execute_admittance_substeps(self.gs_scene.step)
+        else:
+            for _ in range(self.admittance_substeps):
+                self.gs_scene.step()
         self.update_state()
 
     def _rand_cameras_extrinsics(self, _envs_idx: th.Tensor) -> None:
@@ -547,6 +571,34 @@ class GenesisScene(BaseScene):
 
         self.manipulator.set_joints_pd_gains(kp_gain=kp_scale, kv_gain=kv_scale)
 
+    def _rand_admittance_dynamics(self, envs_idx: th.Tensor) -> None:
+        cfg = self._cfg_dr.admittance
+        if not cfg.enabled:
+            return
+
+        n = len(envs_idx)
+        u = th.rand(n, 4, device=self.device)
+
+        def sample(col: int, low_high: list[float]) -> th.Tensor:
+            low, high = low_high
+            return low + u[:, col] * (high - low)
+
+        mass = self._cfg_robot.admittance_mass * sample(0, cfg.mass_scale_range)
+        stiffness = self._cfg_robot.admittance_stiffness * sample(
+            1, cfg.stiffness_scale_range
+        )
+        damping_ratio = self._cfg_robot.admittance_damping_ratio * sample(
+            2, cfg.damping_ratio_scale_range
+        )
+        tracking_lag = sample(3, cfg.tracking_lag_s_range)
+        self.manipulator.set_admittance_dynamics(
+            mass=mass,
+            stiffness=stiffness,
+            damping_ratio=damping_ratio,
+            tracking_lag_s=tracking_lag,
+            envs_idx=envs_idx,
+        )
+
     def _rand_ft_sensor_bias(self, envs_idx: th.Tensor) -> None:
         cfg = self._cfg_dr.ft_sensor_bias
         if not cfg.enabled:
@@ -569,3 +621,44 @@ class GenesisScene(BaseScene):
             [*cfg.force_walk_std, *cfg.torque_walk_std], device=self.device
         )
         self.manipulator.set_ft_drift(rate, walk, envs_idx=envs_idx)
+
+    def _rand_ft_sensor_dynamics(self, envs_idx: th.Tensor) -> None:
+        cfg = self._cfg_dr.ft_sensor_dynamics
+        if not cfg.enabled:
+            return
+
+        n = len(envs_idx)
+        b_lo, b_hi = cfg.viscous_damping_range
+        k_lo, k_hi = cfg.cable_stiffness_range
+        viscous = b_lo + th.rand(n, 2, device=self.device) * (b_hi - b_lo)
+        # Cable pull can point in either direction along each axis
+        cable_mag = k_lo + th.rand(n, 2, device=self.device) * (k_hi - k_lo)
+        cable_sign = th.where(th.rand(n, 2, device=self.device) < 0.5, -1.0, 1.0)
+        noise_std = th.tensor(
+            cfg.motion_noise_std, dtype=th.float32, device=self.device
+        )
+        self.manipulator.set_ft_dynamics(
+            viscous_damping=viscous,
+            cable_stiffness=cable_mag * cable_sign,
+            motion_noise_std=noise_std,
+            motion_noise_corr=cfg.motion_noise_corr,
+            envs_idx=envs_idx,
+        )
+
+    def _rand_object_physics(self, envs_idx: th.Tensor) -> None:
+        cfg = self._cfg_dr.object_physics
+        if not cfg.enabled:
+            return
+
+        n = len(envs_idx)
+        f_lo, f_hi = cfg.friction_ratio_range
+        m_lo, m_hi = cfg.mass_scale_range
+        for obj in self._entity_registry.values():
+            if obj.properties.fixed or not obj.properties.collision:
+                continue
+            if not hasattr(obj, "set_friction_ratio"):
+                continue
+            friction_ratio = f_lo + th.rand(n, device=self.device) * (f_hi - f_lo)
+            mass_scale = m_lo + th.rand(n, device=self.device) * (m_hi - m_lo)
+            obj.set_friction_ratio(friction_ratio, envs_idx=envs_idx)
+            obj.set_mass_scale(mass_scale, envs_idx=envs_idx)
