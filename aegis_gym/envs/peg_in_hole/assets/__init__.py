@@ -1,4 +1,5 @@
 from .assets import (
+    CACHE_ENV_VAR,
     HoleFrame,
     PihAssets,
     export_pih_assets,
@@ -11,6 +12,7 @@ from .geometry import Box, PihGeometry, Rect, Slot, build_geometry, decompose_pl
 from .urdf import mass_properties, write_urdf
 
 __all__ = [
+    "CACHE_ENV_VAR",
     "NOMINAL_YAML",
     "BoardCfg",
     "Box",

@@ -3,13 +3,13 @@ from types import SimpleNamespace
 
 import pytest
 import torch as th
-from aegis_gym.aux.pih_assets.assets import CACHE_ENV_VAR
 
 from aegis_gym.aux.geom import transform_by_quat, transform_quat_by_quat
 from aegis_gym.aux.pih_assets import PihAssetsCfg
 from aegis_gym.config.config_manager import ConfigManager
 from aegis_gym.envs import PegInHoleEnv
 from aegis_gym.envs.objects import ObjectType
+from aegis_gym.envs.peg_in_hole.assets import CACHE_ENV_VAR
 from aegis_gym.envs.peg_in_hole_env import quat_to_yaw, wrap_symmetric, yaw_to_quat
 from aegis_gym.envs.scene.base_scene import BaseScene
 

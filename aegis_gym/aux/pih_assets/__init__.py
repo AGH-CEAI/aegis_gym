@@ -1,4 +1,5 @@
 from aegis_gym.envs.peg_in_hole.assets import (
+    CACHE_ENV_VAR,
     HoleFrame,
     PihAssets,
     export_pih_assets,
@@ -30,6 +31,7 @@ from aegis_gym.envs.peg_in_hole.assets.urdf import (
 )
 
 __all__ = [
+    "CACHE_ENV_VAR",
     "NOMINAL_YAML",
     "BoardCfg",
     "Box",
