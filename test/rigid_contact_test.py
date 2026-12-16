@@ -19,8 +19,8 @@ _SCENE_MANAGED_KEYS = (
 _SAMPLE = {
     "box_box_detection": True,
     "constraint_timeconst": 0.02,
-    "noslip_iterations": 5,
-    "iterations": 100,
+    "no_slip_iterations": 5,
+    "solver_iterations": 100,
 }
 
 
@@ -60,8 +60,8 @@ def test_scene_managed_keys_are_rejected(key):
     "overrides",
     [
         {"box_box_detection": 1},  # int is not a bool
-        {"iterations": 10.5},
-        {"iterations": True},  # bool is not an int
+        {"solver_iterations": 10.5},
+        {"solver_iterations": True},  # bool is not an int
         {"constraint_timeconst": "0.01"},
     ],
 )

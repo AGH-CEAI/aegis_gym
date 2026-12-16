@@ -79,7 +79,7 @@ env:
 sim:
   rigid_contact:
     box_box_detection: True
-    noslip_iterations: 5
+    no_slip_iterations: 5
 
 dr:
   enabled: True

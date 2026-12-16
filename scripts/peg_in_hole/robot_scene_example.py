@@ -1,7 +1,6 @@
 """
 Example peg-in-hole robot scene, built like the Push-T env: the robot, the board with the hole fixed on the table, and
-the peg standing on the table next to it, both loaded from the URDF/STL files in `aegis_gym/assets/peg_in_hole/`
-(`python3 -m scripts.peg_in_hole.generate_assets` writes them from `nominal.yaml`).
+the peg standing on the table next to it, both loaded from the URDF/STL files.
 
 The placement is a dict like an `env_specific_dict` (`POSITIONS`, `--positions` overrides it). The script builds
 the scene offline (the default config, cameras off, the robot URDF from the local ClearML dataset cache), moves the

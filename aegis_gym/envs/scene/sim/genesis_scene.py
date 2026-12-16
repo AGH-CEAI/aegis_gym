@@ -20,6 +20,7 @@ from aegis_gym.config.types import (
     RobotCfg,
     SimCfg,
 )
+from aegis_gym.config.types.sim import rigid_contact_to_genesis
 from aegis_gym.envs.manipulator import BaseManipulator, GenesisManipulator
 from aegis_gym.envs.objects import (
     BaseObject,
@@ -156,7 +157,7 @@ class GenesisScene(BaseScene):
                 enable_joint_limit=True,
                 batch_dofs_info=True,  # Enables (n_evs, n_dofs) shape
                 batch_links_info=True,  # Enables (n_envs, n_links, ...) shapes
-                **rigid_contact,  # validated against RIGID_CONTACT_KEYS in SimCfg
+                **rigid_contact_to_genesis(rigid_contact),
             ),
             vis_options=gs.options.VisOptions(
                 rendered_envs_idx=(

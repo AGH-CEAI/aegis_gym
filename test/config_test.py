@@ -201,7 +201,7 @@ def test_peg_in_hole_preset_config_is_applied():
     assert env_dict["asset_overrides"] is None
     assert cfg.sim_cfg.rigid_contact == {
         "box_box_detection": True,
-        "noslip_iterations": 5,
+        "no_slip_iterations": 5,
     }
     _assert_robot_domain_randomization_enabled()
 
@@ -285,7 +285,7 @@ def _get_source_sections() -> dict:
     rl = defaults["rl"]
     rl["policy"]["actor"]["hidden_dims"] = [256, 256, 128]
     bc = {**defaults["bc"], "learning_rate": 0.123}
-    sim = {**defaults["sim"], "rigid_contact": {"noslip_iterations": 7}}
+    sim = {**defaults["sim"], "rigid_contact": {"no_slip_iterations": 7}}
     return {"env": env, "sim": sim, "rl": rl, "bc": bc}
 
 
@@ -295,7 +295,7 @@ def test_source_task_config_is_applied(monkeypatch):
     cfg = cm.get_config()
 
     assert cfg.env_cfg.env_name == "push_t"
-    assert cfg.sim_cfg.rigid_contact == {"noslip_iterations": 7}
+    assert cfg.sim_cfg.rigid_contact == {"no_slip_iterations": 7}
     assert cfg.rl_cfg.policy.actor.hidden_dims == [256, 256, 128]
     # runtime entries come from the current run
     assert cfg.env_cfg.num_envs == 10
