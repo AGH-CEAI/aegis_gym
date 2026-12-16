@@ -381,7 +381,7 @@ def get_preview_target_task(args: LaunchArgs) -> Task:
             f"The ClearML task {task_id} is published, its Debug Samples can't be extended."
         )
     prefix = checkpoint_prefix(args.algorithm)
-    if not ClearMLCheckpoints(task).list(prefix=prefix):
+    if not ClearMLCheckpoints(task).list_checkpoints(prefix=prefix):
         raise FileNotFoundError(
             f"The ClearML task {task_id} has no `{prefix}_<N>` checkpoints."
         )

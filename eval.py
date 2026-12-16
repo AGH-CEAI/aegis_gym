@@ -121,8 +121,9 @@ def get_source_task_id(args: LaunchArgs) -> str | None:
 def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     """
     Records the policy preview of each `model_<N>` (BC: `checkpoint_<N>`) checkpoint of the
-    `target` training task and reports it to its Debug Samples (and the `policy_preview/*` scalars), at the iteration the
-    training would have reported it at (see `preview_iteration()`).
+    `target` training task and reports it to its Debug Samples (and the `policy_preview/*`
+    scalars), at the iteration the training would have reported it at (see
+    `preview_iteration()`).
     """
     logger = get_logger("Eval")
     algorithm = cfg.args.algorithm
@@ -141,7 +142,7 @@ def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
 
     load_checkpoint = make_checkpoint_loader(env=env, cfg=cfg)
     checkpoints = ClearMLCheckpoints(target)
-    listed = checkpoints.list(prefix=checkpoint_prefix(algorithm))
+    listed = checkpoints.list_checkpoints(prefix=checkpoint_prefix(algorithm))
     logger.info(
         f"Previewing {len(listed)} checkpoints of the task {target.id}: "
         + ", ".join(name for _, name in listed)
@@ -205,7 +206,7 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
 
     prefix = checkpoint_prefix(args.algorithm)
     checkpoints = ClearMLCheckpoints(target)
-    listed = checkpoints.list(prefix=prefix)
+    listed = checkpoints.list_checkpoints(prefix=prefix)
     named = {"last": listed[-1][1]} if listed else {}
     if "model_best" in checkpoints:
         named["best"] = "model_best"

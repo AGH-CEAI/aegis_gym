@@ -43,15 +43,16 @@ class ClearMLCheckpoints:
         self._models = _output_models(task)
         self._artifacts = _checkpoint_artifacts(task)
 
-    def list(self, prefix: str = "model") -> list[tuple[int, str]]:
+    def list_checkpoints(self, prefix: str = "model") -> list[tuple[int, str]]:
         """The (iteration, name) of the available `<prefix>_<N>` checkpoints by iteration, one
         per iteration (`checkpoint_50` or `checkpoint_0050`), e.g. without the `model_best`."""
         pattern = re.compile(rf"^{re.escape(prefix)}_(\d+)$")
         by_iteration: dict[int, tuple[_Source, str]] = {}
         for name in {*self._models, *self._artifacts}:
             match = pattern.match(name)
-            source = self._source(name)
-            if match is None or source is None:
+            # resolved only for the matching names: it may check the model's local file
+            source = None if match is None else self._source(name)
+            if source is None:
                 continue
             candidate = (source, name)
             iteration = int(match.group(1))
@@ -201,7 +202,8 @@ def connect_checkpoint_input_model(
     Connects the checkpoint resolved as in `resolve_checkpoint()` to the current task as its input
     model `name`: the ClearML model `clearml_model_id` as is, otherwise the model of the latest
     `<clearml_artifact_name>_<N>` checkpoint of the task `clearml_task_id` (see
-    `ClearMLCheckpoints.get_input_model()`). Failures are only logged, the training doesn't depend on them.
+    `ClearMLCheckpoints.get_input_model()`). Failures are only logged, the training doesn't
+    depend on them.
     """
     task = Task.current_task()
     if task is None or (clearml_task_id is None and clearml_model_id is None):
@@ -212,7 +214,7 @@ def connect_checkpoint_input_model(
             model = InputModel(model_id=clearml_model_id)
         else:
             checkpoints = ClearMLCheckpoints(Task.get_task(task_id=clearml_task_id))
-            listed = checkpoints.list(clearml_artifact_name)
+            listed = checkpoints.list_checkpoints(clearml_artifact_name)
             if not listed:
                 return None
             _, checkpoint_name = listed[-1]
