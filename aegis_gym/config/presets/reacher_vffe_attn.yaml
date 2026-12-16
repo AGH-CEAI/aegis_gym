@@ -3,7 +3,8 @@
 # sends the feature map z_t (128 x 28 x 28) of every camera as the observation group "z_<camera>"; the actor pools
 # each map with its own learned attention pool (the VFFE paper's readout, enc_mem_dec.readouts:AttentionPool) and
 # gets the TCP pose; the critic keeps the privileged state. Same as presets/reacher_vffe.yaml otherwise.
-# Memory: the rollout storage keeps the maps in FP16 (3 x 200 kB/step), e.g. 256 envs x 24 steps = 3.7 GB.
+# Memory: the rollout storage keeps the maps in FP16 (3 x 200 kB/step), e.g. 256 envs x 24 steps = 3.5 GB; with
+# Genesis and the batch renderer (~7 GB) and the PPO update, 256 envs need a 24 GB GPU.
 # Domain randomization: image augmentation (brightness/contrast/gamma/channels ~ the LED strips)
 # and scene-camera pose jitter. Needs the enc_mem_dec package (frozen encoders,
 # readouts), installed separately like the BC memory (not a dependency of aegis_gym).
@@ -42,7 +43,9 @@ rl:
     # Training
     learning_rate: 0.0003
     num_learning_epochs: 5
-    num_mini_batches: 4
+    # 8 (not 4): with 3 cameras the attention pools over 3 x 784 tokens of a 1536-sample minibatch (256 envs) need
+    # >14 GB of activations next to ~7 GB of Genesis + batch renderer (OOM on 24 GB); 768 samples fit
+    num_mini_batches: 8
     schedule: "adaptive"  # adaptive, fixed
     # Value function
     value_loss_coef: 1.0
