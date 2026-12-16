@@ -128,6 +128,8 @@ class PushTEnv(BaseEnv):
 
         self.reward_scales = env_dict["reward_scales"]
         self.tee_contact_productive = env_dict["tee_contact_productive"]
+        self.action_l2_near_m = env_dict["action_l2_near_m"]
+        self.action_l2_far_m = env_dict["action_l2_far_m"]
         self.track_tee_contact = env_dict["log_tee_contact"] or any(
             self.reward_scales.get(name, 0.0) != 0.0
             for name in ("tee_contact", "tee_contact_break")
@@ -200,7 +202,14 @@ class PushTEnv(BaseEnv):
                 # the contact of the last step lost in this one (an episode's first step excluded): a negative
                 # scale penalizes the touch-and-retreat "kiting"
                 "tee_contact_break": 0.0,
+                # ||a_t||^2 of the policy's (clipped) actions near the tee (see `action_l2_near_m`): a negative scale
+                # is an L2 control cost, the time-optimal bang-bang pushing becomes a continuous feedback law there
+                "action_l2": 0.0,
             },
+            # the `action_l2` weight over the TCP distance to the tee footprint [m]: 1 up to `near`, linearly 0 at `far`;
+            # `far` None: the whole workspace (a global control cost)
+            "action_l2_near_m": 0.05,
+            "action_l2_far_m": 0.10,
             # `tee_contact` paid only in the steps that bring the tee closer to the goal
             "tee_contact_productive": False,
             # the episodes' contact share and breaks in the episode metrics, also without the contact rewards
@@ -980,6 +989,16 @@ class PushTEnv(BaseEnv):
             q = (local - c).abs() - h
             dists.append(th.linalg.vector_norm(th.clamp(q, min=0.0), dim=-1))
         return th.stack(dists, dim=-1).min(dim=-1).values
+
+    def _action_l2_weight(self) -> th.Tensor:
+        """[N] the `action_l2` weight at the TCP distance to the tee footprint (1 near the tee, 0 far from it)."""
+        if self.action_l2_far_m is None:
+            return th.ones_like(self.tcp_dist)
+        span = self.action_l2_far_m - self.action_l2_near_m
+        return ((self.action_l2_far_m - self.tcp_dist) / span).clamp(0.0, 1.0)
+
+    def _reward_action_l2(self) -> th.Tensor:
+        return self._action_l2_weight() * (self.actions**2).sum(dim=-1)
 
     def _reward_action_rate(self) -> th.Tensor:
         change = ((self.actions - self.last_actions) ** 2).sum(dim=-1)

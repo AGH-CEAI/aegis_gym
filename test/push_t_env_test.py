@@ -443,3 +443,40 @@ def test_the_contact_rewards_are_zero_without_the_sim_contacts():
     _, reward, *_ = env._step(th.zeros(NUM_ENVS, 2))
 
     assert reward.tolist() == [0.0, 0.0, 0.0]
+
+
+def _l2_env(
+    tcp_dist: list[float], near: float = 0.05, far: float | None = 0.10
+) -> PushTEnv:
+    env = _with_rewards(
+        _stepping_env(success=[False] * NUM_ENVS, off_table=[False] * NUM_ENVS),
+        {"action_l2": -1.0},
+    )
+    env.action_l2_near_m, env.action_l2_far_m = near, far
+    env._tcp_to_tee_footprint_distance = lambda: th.tensor(tcp_dist)
+    return env
+
+
+def test_the_action_l2_cost_is_full_near_the_tee_and_off_far_from_it():
+    # env 0: at the tee, env 1: halfway between near and far, env 2: beyond far
+    env = _l2_env([0.0, 0.075, 0.3])
+    # clipped to [-1, 1] first: ||a||^2 = 2 for all three
+    actions = th.tensor([[1.0, 1.0], [-1.0, 1.0], [3.0, -1.0]])
+
+    _, reward, *_ = env._step(actions)
+
+    assert reward.tolist() == pytest.approx([-2.0, -1.0, 0.0])
+
+
+def test_the_action_l2_cost_without_far_is_global():
+    env = _l2_env([0.0, 0.075, 0.3], far=None)
+
+    _, reward, *_ = env._step(th.tensor([[0.5, 0.0], [0.0, 1.0], [1.0, 0.0]]))
+
+    assert reward.tolist() == pytest.approx([-0.25, -1.0, -1.0])
+
+
+def test_the_action_l2_cost_is_off_by_default():
+    defaults = PushTEnv.get_default_env_specific_dict()
+    assert defaults["reward_scales"]["action_l2"] == 0.0
+    assert (defaults["action_l2_near_m"], defaults["action_l2_far_m"]) == (0.05, 0.10)
