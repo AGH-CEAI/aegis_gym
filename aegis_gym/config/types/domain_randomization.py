@@ -106,6 +106,41 @@ class FtSensorImpulseCfg(ToggleCfg):
 
 
 @dataclass(slots=True, frozen=True)
+class FtSensorDynamicsCfg(ToggleCfg):
+    """Dynamic F/T disturbances during motion (cable drag/stiffness + correlated motion noise),
+    fitted from real UR5e free-space trajectories."""
+
+    enabled: bool = False
+    # Viscous drag [Ns/m] opposing TCP velocity in world XY, sampled uniformly per episode
+    viscous_damping_range: list[float] = field(default_factory=lambda: [0.0, 6.0])
+    # Position-dependent cable pull [N/m] in world XY relative to episode start, sampled per episode
+    cable_stiffness_range: list[float] = field(default_factory=lambda: [0.0, 20.0])
+    # Correlated motion-induced residual force std [N] per world axis [x, y, z]
+    motion_noise_std: list[float] = field(default_factory=lambda: [0.8, 0.8, 0.3])
+    motion_noise_corr: float = 0.5
+
+
+@dataclass(slots=True, frozen=True)
+class AdmittanceDRCfg(ToggleCfg):
+    """Per-episode randomization of the simulated A1 admittance dynamics and tracking lag."""
+
+    enabled: bool = False
+    mass_scale_range: list[float] = field(default_factory=lambda: [0.8, 1.2])
+    stiffness_scale_range: list[float] = field(default_factory=lambda: [0.7, 1.3])
+    damping_ratio_scale_range: list[float] = field(default_factory=lambda: [0.8, 1.2])
+    tracking_lag_s_range: list[float] = field(default_factory=lambda: [0.045, 0.065])
+
+
+@dataclass(slots=True, frozen=True)
+class ObjectPhysicsDRCfg(ToggleCfg):
+    """Per-episode randomization of dynamic scene object friction and mass (e.g. Push-T tee)."""
+
+    enabled: bool = False
+    friction_ratio_range: list[float] = field(default_factory=lambda: [0.5, 1.75])
+    mass_scale_range: list[float] = field(default_factory=lambda: [0.7, 1.4])
+
+
+@dataclass(slots=True, frozen=True)
 class DomainRandomizationCfg(ToggleCfg):
     debug_viewer: bool = False
 
@@ -123,3 +158,6 @@ class DomainRandomizationCfg(ToggleCfg):
     ft_sensor_bias: FtSensorBiasCfg = field(default_factory=FtSensorBiasCfg)
     ft_sensor_drift: FtSensorDriftCfg = field(default_factory=FtSensorDriftCfg)
     ft_sensor_impulses: FtSensorImpulseCfg = field(default_factory=FtSensorImpulseCfg)
+    ft_sensor_dynamics: FtSensorDynamicsCfg = field(default_factory=FtSensorDynamicsCfg)
+    admittance: AdmittanceDRCfg = field(default_factory=AdmittanceDRCfg)
+    object_physics: ObjectPhysicsDRCfg = field(default_factory=ObjectPhysicsDRCfg)
