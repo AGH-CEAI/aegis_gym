@@ -4,7 +4,7 @@ The peg and the board with the hole, as URDF (collision from box primitives, vis
 3D printing). Like the Push-T tee in `../push_t/`, the envs load the files from this folder.
 
 | File | What |
-|---|---|
+|------|------|
 | `nominal.yaml` | **The only file to edit**: the dimensions, in metres and kilograms |
 | `peg.urdf`, `peg.stl` | the peg: 25 x 25 x 80 mm, 40 g |
 | `board.urdf`, `board.stl` | the board: 249 x 69 x 30 mm, four 25 mm deep holes of 2.0 / 1.5 / 1.0 / 0.5 mm clearance per side, 5 mm floor |
@@ -53,7 +53,7 @@ From Python, the same with `export_pih_assets(cfg, out_dir)`, or `generate_pih_a
 by a hash of the parameters (`~/.cache/aegis_gym/pih_assets/`, or `$AEGIS_GYM_PIH_CACHE`):
 
 ```python
-from aegis_gym.aux.pih_assets import PihAssetsCfg, generate_pih_assets
+from aegis_gym.envs.peg_in_hole.assets import PihAssetsCfg, generate_pih_assets
 
 assets = generate_pih_assets(
     PihAssetsCfg.from_yaml(overrides={"board": {"clearances": [0.0005]}})

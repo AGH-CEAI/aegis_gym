@@ -26,10 +26,10 @@ Featuring real-time control of the physical robot via a <a href="https://github.
 ---
 ## Environments catalogue
 
-|                                                                                                 |                                                                                               |                 |
-| ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | --------------- |
-| [**Reacher**](./aegis_gym/envs/reacher_env.py)                                                  | [**T-Pusher**](./aegis_gym/envs/push_t_env.py)                                                | [**Peg-in-Hole**](./aegis_gym/envs/peg_in_hole_env.py) |                                              | [**Peg-in-Hole**](./aegis_gym/envs/peg_in_hole_env.py) |
-| <a href="./aegis_gym/envs/reacher_env.py"><img src="./docs/aegis_reacher.png" height="128"></a> | <a href="./aegis_gym/envs/push_t_env.py"><img src="./docs/aegis_push_t.png" height="128"></a> | W.I.P.          |
+| **Reacher** | **T-Pusher** | **Peg-in-Hole** |
+| --- | --- | --- |
+| [Reacher](./aegis_gym/envs/reacher_env.py) | [T-Pusher](./aegis_gym/envs/push_t_env.py) | [Peg-in-Hole](./aegis_gym/envs/peg_in_hole_env.py) |
+| <a href="./aegis_gym/envs/reacher_env.py"><img src="./docs/aegis_reacher.png" height="128"></a> | <a href="./aegis_gym/envs/push_t_env.py"><img src="./docs/aegis_push_t.png" height="128"></a> | <a href="./aegis_gym/envs/peg_in_hole_env.py"><img src="./docs/aegis_peg_in_hole.png" height="128"></a> |
 
 
 ---
