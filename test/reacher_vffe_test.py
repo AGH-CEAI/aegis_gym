@@ -91,3 +91,68 @@ def test_rslrl_observations_have_policy_and_critic_groups():
     td = env._format_rslrl_observations(env._build_agent_observations(obs))
     assert set(td.keys()) == {"policy", "critic"}
     assert td["policy"].shape == (2, 7 + 128) and td["critic"].shape == (2, 14)
+
+
+def _fake_env(readout: str, n: int):
+    env = ReacherVffeEnv.__new__(ReacherVffeEnv)
+    env._scene = None
+    env._camera_model = build_camera_model({**CFG, "readout": readout})
+    env.extras, env.num_envs, env.device = {"observations": {}}, n, "cpu"
+    obs = TensorDict(
+        {
+            Modality.TCP_POSE.value: th.rand(n, 7),
+            Modality.OBJECT_POSE.value: th.rand(n, 7),
+            Modality.CAMERA_SCENE_RGB.value: th.rand(n, 3, 48, 48),
+        },
+        batch_size=[n],
+    )
+    return env, obs
+
+
+def test_attention_pool_camera_model_ends_at_the_feature_map():
+    model = build_camera_model({**CFG, "readout": "attention_pool"})
+    with th.inference_mode():
+        z = model(th.randint(0, 256, (2, 3, 48, 48), dtype=th.uint8))
+    assert z.shape == (2, 128, 8, 8)  # resnet18 layer2 at 64 px: stride 8
+    assert not model.training
+
+
+def test_attention_pool_observation_groups():
+    env, obs = _fake_env("attention_pool", n=3)
+    td = env._format_rslrl_observations(env._build_agent_observations(obs))
+    assert set(td.keys()) == {"policy", "z", "critic"}
+    assert th.equal(td["policy"], obs[Modality.TCP_POSE.value])
+    assert td["z"].shape == (3, 128, 8, 8) and td["z"].dtype == th.float32
+    assert not td["z"].is_inference()  # stored in the rollout, used in the PPO update
+    assert td["critic"].shape == (3, 14)
+
+
+def test_readout_model_from_the_attn_preset_trains_the_attention_pool():
+    """The preset's actor (ReadoutModel + AttentionPool) builds on the env groups and gets gradients in the pool."""
+    from pathlib import Path
+
+    import yaml
+    from rsl_rl.utils import resolve_callable
+
+    preset = yaml.safe_load(
+        (
+            Path(__file__).parent.parent
+            / "aegis_gym/config/presets/reacher_vffe_attn.yaml"
+        ).read_text()
+    )
+    rl = preset["rl"]
+    assert (
+        preset["env"]["env_specific_dict"]["camera_encoder"]["readout"]
+        == "attention_pool"
+    )
+    env, obs = _fake_env("attention_pool", n=4)
+    td = env._format_rslrl_observations(env._build_agent_observations(obs))
+    actor_cfg = dict(rl["policy"]["actor"])
+    cls = resolve_callable(actor_cfg.pop("class_name"))
+    actor = cls(td, rl["obs_groups"], "actor", 6, **actor_cfg)
+    out = actor(td)
+    assert out.shape == (4, 6)
+    out.sum().backward()
+    assert actor.readout.queries.grad is not None
+    assert actor.readout.queries.grad.abs().sum() > 0
+    assert actor.obs_dim == 7  # only the TCP pose is a 1D group

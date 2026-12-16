@@ -46,6 +46,10 @@ class ActorCfg(BaseCfg):
     activation: str
     obs_normalization: bool
     distribution_cfg: DistributionCfg
+    # The learned readout of a feature-map observation group, for
+    # `class_name: "aegis_gym.runners.readout_model:ReadoutModel"`: its `class_name` (e.g.
+    # "enc_mem_dec.readouts:AttentionPool") and keyword arguments. None: no readout (rsl_rl models).
+    readout_cfg: dict | None = None
 
 
 @dataclass(slots=True)

@@ -25,6 +25,8 @@ class OnPolicyRunner(BasePolicyRunner):
         rsl_rl_cfg.update(cfg.logger_cfg.as_dict())
         rsl_rl_cfg["logger"] = resolve_log_writer_cfg(cfg.logger_cfg)
         rsl_rl_cfg.update(rsl_rl_cfg.pop("policy"))
+        if rsl_rl_cfg["actor"].get("readout_cfg") is None:
+            rsl_rl_cfg["actor"].pop("readout_cfg", None)  # only ReadoutModel takes it
         log_dir = cfg.logger_cfg.local_log_dir
         self.runner = RslRlOnPolicyRunner(
             env=env,

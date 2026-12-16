@@ -7,7 +7,11 @@ the RGB frame through the gRPC bridge), so the policy is deployed unchanged. The
 ``inference_mode``; ``env_specific_dict["camera_encoder"]`` configures it:
 
 * ``backbone``: torchvision ResNet name (``resnet18``) truncated after ``last_layer`` (``layer2``), ImageNet weights.
-* ``readout``: ``spatial_softmax`` (keypoints, ``2C``), ``mean_pool`` (``C``), or ``flatten`` (whole map).
+* ``readout``: ``spatial_softmax`` (keypoints, ``2C``), ``mean_pool`` (``C``), ``flatten`` (whole map as a vector),
+  or ``attention_pool``: the camera side sends the feature map ``(C, h, w)`` as the observation group ``z`` and the
+  actor pools it with a learned attention pool (``aegis_gym.runners.readout_model:ReadoutModel``, preset
+  ``reacher_vffe_attn``). The attention pool is learned with the policy, so it runs on the agent side, not on the
+  camera; in the VFFE experiments it kept the zero-shot robustness that spatial softmax lost.
 * ``pca_stats`` / ``pca_dim``: optional fixed channel projection ``C -> d`` before the readout (the camera-side
   compression of the VFFE paper, a 1x1 convolution that also compiles into the OAK-D blob).
 * ``precision``: ``fp16`` as on the OAK-D NPU (RVC2), or ``fp32``.
@@ -66,6 +70,7 @@ def build_camera_model(cfg: dict) -> th.nn.Module:
         "spatial_softmax": SpatialSoftmax,
         "mean_pool": MeanPool,
         "flatten": lambda: th.nn.Flatten(1),
+        "attention_pool": None,  # learned on the agent side: the camera model ends at the feature map
     }
     if cfg["readout"] not in readouts:
         raise ValueError(
@@ -74,7 +79,8 @@ def build_camera_model(cfg: dict) -> th.nn.Module:
     layers = [encoder]
     if cfg["pca_stats"]:
         layers.append(ChannelProjection(cfg["pca_stats"], int(cfg["pca_dim"])))
-    layers.append(readouts[cfg["readout"]]())
+    if readouts[cfg["readout"]] is not None:
+        layers.append(readouts[cfg["readout"]]())
     return th.nn.Sequential(*layers).eval()
 
 
@@ -98,9 +104,11 @@ class ReacherVffeEnv(ReacherEnv):
 
     @th.inference_mode()
     def encode(self, rgb: th.Tensor) -> th.Tensor:
-        """``z_t`` of float RGB ``(N, 3, H, W)`` in ``[0, 1]`` (the format of ``get_camera_image``)."""
+        """``z_t`` of float RGB ``(N, 3, H, W)`` in ``[0, 1]`` (the format of ``get_camera_image``): a vector
+        ``(N, d)``, or the feature map ``(N, C, h, w)`` with the ``attention_pool`` readout."""
         frames = (rgb.clamp(0.0, 1.0) * 255.0).round().to(th.uint8)
-        return self._camera_model(frames).flatten(1).float()
+        z = self._camera_model(frames).float()
+        return z if z.ndim == 4 else z.flatten(1)
 
     def _build_agent_observations(self, obs: TensorDict) -> th.Tensor:
         critic_obs = super()._build_agent_observations(
@@ -110,13 +118,17 @@ class ReacherVffeEnv(ReacherEnv):
         z = self.encode(
             obs[Modality.CAMERA_SCENE_RGB]
         ).clone()  # leave inference mode for the policy update
+        # attention_pool: the feature map is its own group, the actor pools it
+        if z.ndim == 4:
+            self.extras["observations"]["z"] = z
+            return obs[Modality.TCP_POSE]
         return th.cat([obs[Modality.TCP_POSE], z], dim=-1)
 
     def _format_rslrl_observations(self, agent_obs: th.Tensor) -> TensorDict:
         """rsl_rl groups: ``policy`` (TCP pose + z_t) and ``critic`` (privileged state); use
-        ``obs_groups: {actor: [policy], critic: [critic]}``."""
-        return TensorDict(
-            {"policy": agent_obs, "critic": self.extras["observations"]["critic"]},
-            batch_size=self.num_envs,
-            device=self.device,
-        )
+        ``obs_groups: {actor: [policy], critic: [critic]}``. With the ``attention_pool`` readout ``policy`` is the TCP
+        pose and the feature map is the group ``z``: ``obs_groups: {actor: [policy, z], critic: [critic]}``."""
+        groups = {"policy": agent_obs, "critic": self.extras["observations"]["critic"]}
+        if "z" in self.extras["observations"]:
+            groups["z"] = self.extras["observations"]["z"]
+        return TensorDict(groups, batch_size=self.num_envs, device=self.device)
