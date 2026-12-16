@@ -12,7 +12,7 @@ from typing import Any
 import yaml
 
 NOMINAL_YAML = (
-    Path(__file__).resolve().parents[2] / "assets" / "peg_in_hole" / "nominal.yaml"
+    Path(__file__).resolve().parents[3] / "assets" / "peg_in_hole" / "nominal.yaml"
 )
 
 

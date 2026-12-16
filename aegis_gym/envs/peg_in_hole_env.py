@@ -11,18 +11,18 @@ from aegis_gym.aux.geom import (
     transform_quat_by_quat,
 )
 from aegis_gym.aux.logging import get_logger
-from aegis_gym.aux.pih_assets import (
+from aegis_gym.config.types import CameraName, ExpConfig
+from aegis_gym.envs.base_env import BaseEnv, Modality, ResetReturn, StepReturn
+from aegis_gym.envs.manipulator import BaseManipulator
+from aegis_gym.envs.objects import BaseURDF, ObjectProperties, ObjectType
+from aegis_gym.envs.peg_in_hole.assets import (
     PihAssetsCfg,
     PihGeometry,
     build_geometry,
     generate_pih_assets,
 )
-from aegis_gym.aux.pih_assets.geometry import leg_offsets
-from aegis_gym.aux.rand import rand_uniform
-from aegis_gym.config.types import CameraName, ExpConfig
-from aegis_gym.envs.base_env import BaseEnv, Modality, ResetReturn, StepReturn
-from aegis_gym.envs.manipulator import BaseManipulator
-from aegis_gym.envs.objects import BaseURDF, ObjectProperties, ObjectType
+from aegis_gym.envs.peg_in_hole.assets.geometry import leg_offsets
+from aegis_gym.envs.peg_in_hole.utils import rand_uniform
 
 from .registry import register_env
 from .scene import BaseScene
@@ -801,6 +801,19 @@ class PegInHoleEnv(BaseEnv):
         obs[self.PRIVILEGED_OBS_GROUP] = self._build_privileged_observations()
         return obs
 
+    def _build_privileged_observations(self) -> th.Tensor:
+        """The true state for the critic, which never runs on the robot."""
+        obs_components = [
+            self.tip_rel,
+            self._yaw_features(self.yaw_err),
+            self.depth[:, None],
+            self.xy_err[:, None],
+            self.clearance[:, None],
+            self.hole_obs_offset,
+            self.force_norm[:, None],
+        ]
+        return th.cat(obs_components, dim=-1)
+
     def _build_agent_observations(self, obs: TensorDict) -> th.Tensor:
         """
         What the real robot gives: the peg (from the TCP pose and the nominal grasp) w.r.t. the
@@ -915,19 +928,6 @@ class PegInHoleEnv(BaseEnv):
     def _observe_reference_offset(self, tcp_pose: th.Tensor) -> th.Tensor:
         offset = self.manipulator.get_tcp_reference()[:, :3] - tcp_pose[:, :3]
         return self._to_hole_frame(offset)
-
-    def _build_privileged_observations(self) -> th.Tensor:
-        """The true state for the critic, which never runs on the robot."""
-        obs_components = [
-            self.tip_rel,
-            self._yaw_features(self.yaw_err),
-            self.depth[:, None],
-            self.xy_err[:, None],
-            self.clearance[:, None],
-            self.hole_obs_offset,
-            self.force_norm[:, None],
-        ]
-        return th.cat(obs_components, dim=-1)
 
     def _yaw_features(self, yaw_err: th.Tensor) -> th.Tensor:
         """The symmetric yaw error as a continuous [N, 2] feature."""
