@@ -10,7 +10,7 @@ from tensordict import TensorDict
 from tqdm import tqdm
 
 from aegis_gym.aux.logging import get_logger
-from aegis_gym.aux.utils import checkpoint_prefix, list_clearml_checkpoints
+from aegis_gym.aux.utils import ClearMLCheckpoints, checkpoint_prefix
 from aegis_gym.config import LaunchArgs
 from aegis_gym.config.types import (
     IMAGE_MODALITIES,
@@ -381,7 +381,7 @@ def get_preview_target_task(args: LaunchArgs) -> Task:
             f"The ClearML task {task_id} is published, its Debug Samples can't be extended."
         )
     prefix = checkpoint_prefix(args.algorithm)
-    if not list_clearml_checkpoints(task, prefix=prefix):
+    if not ClearMLCheckpoints(task).list(prefix=prefix):
         raise FileNotFoundError(
             f"The ClearML task {task_id} has no `{prefix}_<N>` checkpoints."
         )

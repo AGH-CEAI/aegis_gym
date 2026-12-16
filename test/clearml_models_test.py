@@ -1,21 +1,19 @@
 from collections import OrderedDict
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, PropertyMock
+from urllib.parse import quote
 
 import pytest
 from clearml.backend_interface.task.models import ModelsList
 from clearml.binding.frameworks import WeightsFileHandler
 
-from aegis_gym.aux.utils import checkpoint_prefix, clearml_models
+from aegis_gym.aux.utils import checkpoint_prefix, clearml_models, utils
 from aegis_gym.aux.utils.clearml_models import (
+    ClearMLCheckpoints,
     checkpoint_input_model,
     connect_checkpoint_input_model,
-    get_checkpoint_input_model,
-    get_clearml_checkpoint,
-    has_clearml_checkpoint,
     import_checkpoint_artifact,
     link_teacher_task,
-    list_clearml_checkpoints,
     without_clearml_load_binding,
 )
 from aegis_gym.config.types import Algorithm
@@ -80,8 +78,10 @@ def _task_with_local_models() -> MagicMock:
     "task", [_source_task(), _current_task(), _task_with_local_models()]
 )
 def test_checkpoints_are_listed_by_iteration(task):
-    assert list_clearml_checkpoints(task) == [(100, "model_100"), (1000, "model_1000")]
-    assert list_clearml_checkpoints(task, prefix="checkpoint") == []
+    checkpoints = ClearMLCheckpoints(task)
+
+    assert checkpoints.list() == [(100, "model_100"), (1000, "model_1000")]
+    assert checkpoints.list(prefix="checkpoint") == []
 
 
 @pytest.mark.parametrize(
@@ -94,9 +94,7 @@ def test_checkpoints_of_each_algorithm_are_listed(algorithm, file_name):
         artifacts={}, output_models={name: _model("m", f"https://files/{file_name}")}
     )
 
-    assert list_clearml_checkpoints(task, checkpoint_prefix(algorithm)) == [
-        (1000, name)
-    ]
+    assert ClearMLCheckpoints(task).list(checkpoint_prefix(algorithm)) == [(1000, name)]
 
 
 def test_bc_checkpoints_are_listed_by_their_prefix():
@@ -110,12 +108,27 @@ def test_bc_checkpoints_are_listed_by_their_prefix():
             "Output Model #2": _model("other", "https://files/bc/models/other.pt"),
         },
     )
+    checkpoints = ClearMLCheckpoints(task)
 
-    assert list_clearml_checkpoints(task, prefix="checkpoint") == [
+    assert checkpoints.list(prefix="checkpoint") == [(50, "checkpoint_0050")]
+    assert "model_best" in checkpoints
+    assert "checkpoint_0100" not in checkpoints
+
+
+def test_checkpoint_of_an_iteration_is_listed_once():
+    task = _source_task(
+        artifacts={"model_50": _artifact("https://files/bc/model_50/checkpoint_50.pt")},
+        output_models={
+            "checkpoint_0050": _model(
+                "c50", "https://files/bc/models/checkpoint_0050.pt"
+            )
+        },
+    )
+
+    # the uploaded model is preferred to the artifact
+    assert ClearMLCheckpoints(task).list(prefix="checkpoint") == [
         (50, "checkpoint_0050")
     ]
-    assert has_clearml_checkpoint(task, "model_best")
-    assert not has_clearml_checkpoint(task, "checkpoint_0100")
 
 
 def test_checkpoints_of_an_older_bc_run_are_named_after_their_files(import_model):
@@ -127,29 +140,52 @@ def test_checkpoints_of_an_older_bc_run_are_named_after_their_files(import_model
             "model_best": _artifact("https://files/bc/model_best/model_best.pt"),
         }
     )
+    checkpoints = ClearMLCheckpoints(task)
 
-    assert list_clearml_checkpoints(task, checkpoint_prefix(Algorithm.BC)) == [
+    assert checkpoints.list(checkpoint_prefix(Algorithm.BC)) == [
         (50, "checkpoint_0050"),
         (100, "checkpoint_0100"),
     ]
-    assert list_clearml_checkpoints(task, checkpoint_prefix(Algorithm.RL)) == []
-    assert has_clearml_checkpoint(task, "model_best")
-    assert get_clearml_checkpoint(task, "checkpoint_0100") == Path(
+    assert checkpoints.list(checkpoint_prefix(Algorithm.RL)) == []
+    assert "model_best" in checkpoints
+    assert checkpoints.get_local_copy("checkpoint_0100") == Path(
         "/cache/bc/model_100/checkpoint_0100.pt"
     )
-    get_checkpoint_input_model(task, "checkpoint_0100")
-    assert import_model.call_args.kwargs["weights_url"].endswith("checkpoint_0100.pt")
+    checkpoints.get_input_model("checkpoint_0100")
+    import_model.assert_called_once_with(
+        weights_url="https://files/bc/model_100/checkpoint_0100.pt", framework="PyTorch"
+    )
+    assert import_model.return_value._get_base_model().update.call_args.kwargs[
+        "name"
+    ] == ("PUSH_T_TRAIN_rl / model_100")
+
+
+def test_models_and_artifacts_are_fetched_once():
+    # `task.models` queries the server on every access
+    task = _current_task()
+    models = PropertyMock(return_value=task.models)
+    type(task).models = models
+    checkpoints = ClearMLCheckpoints(task)
+
+    checkpoints.list()
+    assert "model_best" in checkpoints
+    checkpoints.get_local_copy("model_100")
+    checkpoints.get_local_copy("model_1000")
+
+    assert models.call_count == 1
 
 
 def test_checkpoint_is_downloaded_from_its_model():
     task = _current_task()
 
-    assert get_clearml_checkpoint(task, "model_1000") == Path("/cache/m1000.pt")
+    assert ClearMLCheckpoints(task).get_local_copy("model_1000") == Path(
+        "/cache/m1000.pt"
+    )
 
 
 def test_checkpoint_of_an_older_run_is_downloaded_from_its_artifact():
     for task in (_source_task(), _task_with_local_models()):
-        assert get_clearml_checkpoint(task, "model_1000") == Path(
+        assert ClearMLCheckpoints(task).get_local_copy("model_1000") == Path(
             "/cache/rl/model_1000.pt"
         )
         task.models["output"].get(
@@ -157,14 +193,52 @@ def test_checkpoint_of_an_older_run_is_downloaded_from_its_artifact():
         ).get_local_copy.assert_not_called()
 
 
-def test_local_model_on_this_machine_is_used(tmp_path):
-    weights = tmp_path / "model_100.pt"
+def _local_model_task(tmp_path: Path, artifacts: dict | None = None) -> MagicMock:
+    """An older run outside of the agent, its checkpoint file is on this machine."""
+    weights = tmp_path / "logs dir" / "model_100.pt"
+    weights.parent.mkdir()
     weights.touch()
-    model = _model("m100", f"file://{weights}")
-    model.get_local_copy.return_value = str(weights)
-    task = _source_task(output_models={"model_100": model})
+    model = _model("m100", f"file://{quote(str(weights))}")
+    return _source_task(artifacts=artifacts or {}, output_models={"model_100": model})
 
-    assert get_clearml_checkpoint(task, "model_100") == weights
+
+def test_artifact_is_preferred_to_a_local_model_file(tmp_path):
+    # the log directory isn't unique to a run, a later run may have overwritten the file
+    task = _local_model_task(
+        tmp_path, artifacts={"model_100": _artifact("https://files/rl/model_100.pt")}
+    )
+
+    assert ClearMLCheckpoints(task).get_local_copy("model_100") == Path(
+        "/cache/rl/model_100.pt"
+    )
+
+
+def test_local_model_file_is_the_last_resort(tmp_path, monkeypatch):
+    input_model = MagicMock()
+    monkeypatch.setattr(f"{_MODULE}.InputModel", input_model)
+    checkpoints = ClearMLCheckpoints(_local_model_task(tmp_path))
+
+    assert checkpoints.list() == [(100, "model_100")]
+    assert checkpoints.get_local_copy("model_100") == (
+        tmp_path / "logs dir" / "model_100.pt"
+    )
+    checkpoints.get_input_model("model_100")
+    input_model.assert_called_once_with(model_id="m100")
+
+
+def test_model_without_its_file_is_not_a_checkpoint():
+    task = _source_task(
+        artifacts={},
+        output_models={
+            "model_best": _model("best", "file:///tmp/missing_logs/model_best.pt")
+        },
+    )
+    checkpoints = ClearMLCheckpoints(task)
+
+    assert "model_best" not in checkpoints
+    assert checkpoints.list() == []
+    with pytest.raises(FileNotFoundError, match="model_best"):
+        checkpoints.get_local_copy("model_best")
 
 
 def test_artifact_is_downloaded_if_the_model_download_fails():
@@ -174,19 +248,25 @@ def test_artifact_is_downloaded_if_the_model_download_fails():
     )
     task.models["output"]["model_1000"].get_local_copy.return_value = None
 
-    assert get_clearml_checkpoint(task, "model_1000") == Path("/cache/rl/model_1000.pt")
+    assert ClearMLCheckpoints(task).get_local_copy("model_1000") == Path(
+        "/cache/rl/model_1000.pt"
+    )
 
 
 def test_missing_checkpoint_raises():
+    checkpoints = ClearMLCheckpoints(_current_task())
+
     with pytest.raises(FileNotFoundError, match="model_7"):
-        get_clearml_checkpoint(_current_task(), "model_7")
+        checkpoints.get_local_copy("model_7")
+    with pytest.raises(FileNotFoundError, match="model_7"):
+        checkpoints.get_input_model("model_7")
 
 
 def test_checkpoint_model_is_the_task_output_model(monkeypatch):
     input_model = MagicMock()
     monkeypatch.setattr(f"{_MODULE}.InputModel", input_model)
 
-    model = get_checkpoint_input_model(_current_task(), "model_1000")
+    model = ClearMLCheckpoints(_current_task()).get_input_model("model_1000")
 
     input_model.assert_called_once_with(model_id="m1000")
     assert model is input_model.return_value
@@ -197,11 +277,24 @@ def test_checkpoint_model_of_an_older_run_is_its_imported_artifact(import_model)
     for task in (_source_task(), _task_with_local_models()):
         import_model.reset_mock()
 
-        get_checkpoint_input_model(task, "model_1000")
+        ClearMLCheckpoints(task).get_input_model("model_1000")
 
         import_model.assert_called_once_with(
             weights_url="https://files/rl/model_1000.pt", framework="PyTorch"
         )
+
+
+def test_local_model_weights_are_taken_from_the_source_task(monkeypatch, tmp_path):
+    task = _local_model_task(
+        tmp_path, artifacts={"model_100": _artifact("https://files/rl/model_100.pt")}
+    )
+    model = task.models["output"]["model_100"]
+    monkeypatch.setattr(
+        utils, "Model", lambda model_id: MagicMock(url=model.url, task="rl_task_id")
+    )
+    monkeypatch.setattr(utils.Task, "get_task", lambda task_id: task)
+
+    assert utils.get_clearml_model_weights("m100") == Path("/cache/rl/model_100.pt")
 
 
 @pytest.fixture

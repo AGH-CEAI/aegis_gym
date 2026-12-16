@@ -10,10 +10,8 @@ from tqdm import tqdm
 
 from aegis_gym.aux.logging import get_logger, setup_logger
 from aegis_gym.aux.utils import (
+    ClearMLCheckpoints,
     checkpoint_prefix,
-    get_clearml_checkpoint,
-    has_clearml_checkpoint,
-    list_clearml_checkpoints,
     load_policy,
     without_clearml_load_binding,
 )
@@ -123,8 +121,7 @@ def get_source_task_id(args: LaunchArgs) -> str | None:
 def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     """
     Records the policy preview of each `model_<N>` (BC: `checkpoint_<N>`) checkpoint of the
-    `target` training task and
-    reports it to its Debug Samples (and the `policy_preview/*` scalars), at the iteration the
+    `target` training task and reports it to its Debug Samples (and the `policy_preview/*` scalars), at the iteration the
     training would have reported it at (see `preview_iteration()`).
     """
     logger = get_logger("Eval")
@@ -143,13 +140,14 @@ def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         raise RuntimeError("The policy preview isn't available for this environment.")
 
     load_checkpoint = make_checkpoint_loader(env=env, cfg=cfg)
-    checkpoints = list_clearml_checkpoints(target, prefix=checkpoint_prefix(algorithm))
+    checkpoints = ClearMLCheckpoints(target)
+    listed = checkpoints.list(prefix=checkpoint_prefix(algorithm))
     logger.info(
-        f"Previewing {len(checkpoints)} checkpoints of the task {target.id}: "
-        + ", ".join(name for _, name in checkpoints)
+        f"Previewing {len(listed)} checkpoints of the task {target.id}: "
+        + ", ".join(name for _, name in listed)
     )
-    for checkpoint_iter, name in checkpoints:
-        policy = load_checkpoint(get_clearml_checkpoint(target, name))
+    for checkpoint_iter, name in listed:
+        policy = load_checkpoint(checkpoints.get_local_copy(name))
         recorder.record(
             policy=policy, iteration=preview_iteration(algorithm, checkpoint_iter)
         )
@@ -206,9 +204,10 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         raise RuntimeError("The policy evaluation isn't available for this setup.")
 
     prefix = checkpoint_prefix(args.algorithm)
-    checkpoints = list_clearml_checkpoints(target, prefix=prefix)
-    named = {"last": checkpoints[-1][1]} if checkpoints else {}
-    if has_clearml_checkpoint(target, "model_best"):
+    checkpoints = ClearMLCheckpoints(target)
+    listed = checkpoints.list(prefix=prefix)
+    named = {"last": listed[-1][1]} if listed else {}
+    if "model_best" in checkpoints:
         named["best"] = "model_best"
     if not named:
         raise FileNotFoundError(
@@ -220,7 +219,7 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     # by iteration, so the best checkpoint being the last one is evaluated once
     to_evaluate: dict[int, tuple[Callable, list[str]]] = {}
     for kind, name in named.items():
-        policy, iteration = load_checkpoint(get_clearml_checkpoint(target, name))
+        policy, iteration = load_checkpoint(checkpoints.get_local_copy(name))
         logger.info(f"The {kind} checkpoint `{name}` is of the iteration {iteration}")
         # a copy, the runner's policy is replaced by the next checkpoint
         _, titles = to_evaluate.setdefault(iteration, (copy.deepcopy(policy), []))

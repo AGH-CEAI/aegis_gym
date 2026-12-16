@@ -167,6 +167,30 @@ def test_checkpoints_are_the_task_output_models_only(monkeypatch):
         assert call.kwargs["weights_filename"] == "/tmp/logs/model_best.pt"
         # the resume and the evaluation load the local file
         assert call.kwargs["auto_delete_file"] is False
+        # uploaded before the next save overwrites the file
+        assert call.kwargs["async_enable"] is False
+    (model_100,) = writer._checkpoint_models["model_100"].update_weights.call_args_list
+    assert model_100.kwargs["async_enable"] is True
+
+
+def test_failed_checkpoint_upload_is_only_logged(monkeypatch):
+    model = MagicMock(**{"update_weights.side_effect": ValueError("files server down")})
+    monkeypatch.setattr(clearml_writer, "OutputModel", MagicMock(return_value=model))
+    writer = object.__new__(ClearMLLogWriter)
+    writer.task = MagicMock()
+    writer._checkpoint_models = {}
+
+    writer.save_model("/tmp/logs/model_best.pt", it=90)
+
+
+def test_unavailable_output_destination_is_only_logged():
+    class _Task:
+        output_uri = None
+
+        def __setattr__(self, name, value):
+            raise ValueError("Could not get access credentials")
+
+    ensure_output_destination(_Task())
 
 
 def _writer_with_fake_task(log_cfg_as_hyperparams: bool):

@@ -2,7 +2,7 @@ import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from clearml import Model, Task
 from natsort import natsorted
@@ -15,9 +15,8 @@ from aegis_gym.envs import BaseEnv
 from aegis_gym.runners import BehaviorCloningRunner, OnPolicyRunner
 
 from .clearml_models import (
+    ClearMLCheckpoints,
     checkpoint_input_model,
-    get_clearml_checkpoint,
-    list_clearml_checkpoints,
 )
 
 _LOGGER_NAME = "PolicyLoader"
@@ -182,8 +181,8 @@ def get_clearml_model_weights(clearml_model_id: str) -> Path:
 
     The checkpoint models of the older runs, registered by the `torch.save()` binding, may keep
     the `file://` URL of the training machine (e.g. in `/tmp`), their tasks uploaded the
-    checkpoints as the artifacts. If that local file doesn't exist, the source task's artifact
-    with the same file name is downloaded.
+    checkpoints as the artifacts. Such a model is taken from its source task's artifact of the
+    same file name, see `ClearMLCheckpoints`.
     """
     logger = get_logger(_LOGGER_NAME)
     clearml_model = Model(model_id=clearml_model_id)
@@ -191,25 +190,13 @@ def get_clearml_model_weights(clearml_model_id: str) -> Path:
     if not url.startswith("file://"):
         return Path(clearml_model.get_weights(raise_on_error=True))
 
-    local_path = Path(urlparse(url).path)
-    if local_path.exists():
-        return local_path
-
+    name = Path(unquote(urlparse(url).path)).stem
     logger.info(
-        f"Model {clearml_model_id} file {local_path} doesn't exist, looking for "
-        f"the artifact '{local_path.name}' in the source task {clearml_model.task}"
+        f"Model {clearml_model_id} refers to a local file, looking for the checkpoint "
+        f"'{name}' of its source task {clearml_model.task}"
     )
-    task = Task.get_task(task_id=clearml_model.task)
-    for name, artifact in task.artifacts.items():
-        if artifact.url and Path(urlparse(artifact.url).path).name == local_path.name:
-            artifact_path = artifact.get_local_copy()
-            if artifact_path is None:
-                raise FileNotFoundError(f"Failed to download artifact '{name}'")
-            return Path(artifact_path)
-
-    raise FileNotFoundError(
-        f"Model {clearml_model_id} points to the missing local file {local_path} "
-        f"and the task {clearml_model.task} has no artifact '{local_path.name}'"
+    return ClearMLCheckpoints(Task.get_task(task_id=clearml_model.task)).get_local_copy(
+        name
     )
 
 
@@ -218,14 +205,14 @@ def get_latest_clearml_checkpoint(
 ) -> str:
     """
     The local path of the task's latest `<clearml_artifact_name>_<N>` checkpoint (e.g.
-    'model_100'), see `list_clearml_checkpoints()`.
+    'model_100'), see `ClearMLCheckpoints`.
     """
     logger = get_logger(_LOGGER_NAME)
     logger.info(
         f"Loading the latest checkpoint from ClearML task ID: {clearml_task_id}"
     )
-    task = Task.get_task(task_id=clearml_task_id)
-    matched = list_clearml_checkpoints(task, prefix=clearml_artifact_name)
+    checkpoints = ClearMLCheckpoints(Task.get_task(task_id=clearml_task_id))
+    matched = checkpoints.list(prefix=clearml_artifact_name)
     if not matched:
         raise FileNotFoundError(
             f"No checkpoints '{clearml_artifact_name}_<N>' found in task {clearml_task_id}."
@@ -236,7 +223,7 @@ def get_latest_clearml_checkpoint(
 
     latest_iter, latest_name = matched[-1]
     logger.info(f"Selecting latest: {latest_name} (iter {latest_iter})")
-    return str(get_clearml_checkpoint(task, latest_name))
+    return str(checkpoints.get_local_copy(latest_name))
 
 
 def resolve_latest_local_checkpoint(log_dir: Path, r_pattern: str) -> Path:
@@ -273,12 +260,10 @@ def get_bc_checkpoints(
         logger.info(
             f"Loading all BC checkpoints from ClearML task ID: {clearml_task_id}"
         )
-        task = Task.get_task(task_id=clearml_task_id)
+        checkpoints = ClearMLCheckpoints(Task.get_task(task_id=clearml_task_id))
         results = [
-            Checkpoint(chk_iter, get_clearml_checkpoint(task, name))
-            for chk_iter, name in list_clearml_checkpoints(
-                task, prefix=clearml_artifact_name
-            )
+            Checkpoint(chk_iter, checkpoints.get_local_copy(name))
+            for chk_iter, name in checkpoints.list(prefix=clearml_artifact_name)
         ]
         if not results:
             raise FileNotFoundError(

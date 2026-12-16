@@ -1,5 +1,6 @@
 import os
 import pathlib
+import re
 from dataclasses import asdict
 from typing import Any
 
@@ -7,7 +8,12 @@ from clearml import OutputModel, Task
 from rsl_rl.utils import LogWriter
 from torch.utils.tensorboard import SummaryWriter
 
+from aegis_gym.aux.logging.logging_config import get_logger
+
 CHECKPOINT_MODEL_TAG = "checkpoint"
+_LOGGER_NAME = "ClearMLLogWriter"
+# the checkpoint of an iteration (`model_100`, `checkpoint_0050`), written once
+_ITERATION_CHECKPOINT = re.compile(r"_\d+$")
 
 
 class ClearMLLogWriter(LogWriter):
@@ -65,7 +71,9 @@ class ClearMLLogWriter(LogWriter):
         """
         Registers the checkpoint as the task's output model named after its file (`model_<N>`,
         `checkpoint_<N>`, `model_best`), uploaded to the task's output destination in the
-        background. A checkpoint saved again under the same name (`model_best`) updates its model.
+        background. A checkpoint saved again under the same name (`model_best`) updates its model,
+        uploaded before returning: the next save would overwrite the file being uploaded. A failed
+        upload is only logged, the training doesn't depend on it.
         """
         path = pathlib.Path(model_path)
         model = self._checkpoint_models.get(path.stem)
@@ -77,14 +85,20 @@ class ClearMLLogWriter(LogWriter):
                 tags=[CHECKPOINT_MODEL_TAG],
             )
             self._checkpoint_models[path.stem] = model
-        model.update_weights(
-            weights_filename=str(path),
-            iteration=it,
-            # the local file is still used by the resume and the evaluation
-            auto_delete_file=False,
-            # otherwise every update prepends a line to the model's description
-            update_comment=False,
-        )
+        try:
+            model.update_weights(
+                weights_filename=str(path),
+                iteration=it,
+                # the local file is still used by the resume and the evaluation
+                auto_delete_file=False,
+                # otherwise every update prepends a line to the model's description
+                update_comment=False,
+                async_enable=_ITERATION_CHECKPOINT.search(path.stem) is not None,
+            )
+        except Exception as err:  # noqa: BLE001 (the SDK and the storage errors alike)
+            get_logger(_LOGGER_NAME).warning(
+                f"Failed to upload the checkpoint '{path.stem}': {err}"
+            )
 
     def save_file(self, path: str) -> None:
         self.task.upload_artifact(name=os.path.basename(path), artifact_object=path)
@@ -103,7 +117,15 @@ def ensure_output_destination(task: Task) -> None:
     Uploads the task's output models to the default destination (`default_output_uri` of the
     `clearml.conf`, otherwise the files server), unless the task has its own: without one, a model
     only refers to the local file (`file://`). Set on the task itself, since under the ClearML
-    agent the `Task.init(output_uri=...)` argument is ignored.
+    agent the `Task.init(output_uri=...)` argument is ignored. If the destination isn't writable,
+    it's only logged: the models refer to the local files then, the training goes on.
     """
-    if not task.output_uri:
+    if task.output_uri:
+        return
+    try:
         task.output_uri = True
+    except Exception as err:  # noqa: BLE001 (the SDK and the storage errors alike)
+        get_logger(_LOGGER_NAME).warning(
+            f"The ClearML output destination isn't available, the checkpoints won't be "
+            f"uploaded: {err}"
+        )
