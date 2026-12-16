@@ -629,12 +629,12 @@ class PegInHoleEnv(BaseEnv):
         self._update_insertion_state(peg_pose=self.peg.get_pose())
         self._update_force_obs()
         self._update_obs_noise()
-        self.first_success_buf = self.success_buf & ~self.ever_success_buf
-        self.ever_success_buf |= self.success_buf
         self.engaged_buf |= self._in_stage("engaged")
         self.force_limit_buf = self.force_norm > self.force_limit
         seated = self._in_stage("seated")
         self.success_buf = seated & ~self.force_limit_buf
+        self.first_success_buf = self.success_buf & ~self.ever_success_buf
+        self.ever_success_buf |= self.success_buf
         self.max_force = th.maximum(self.max_force, self.force_norm)
         # copies, the buffers are cleared in place by the reset below
         self.extras["success"] = self.success_buf.clone()
