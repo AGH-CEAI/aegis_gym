@@ -1,28 +1,158 @@
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
+from enum import IntEnum
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
-from clearml import InputModel, Task
+from clearml import InputModel, Model, Task
+from clearml.binding.artifacts import Artifact
 from clearml.binding.frameworks import WeightsFileHandler
 
 from aegis_gym.aux.logging import get_logger
+from aegis_gym.aux.logging.clearml_writer import CHECKPOINT_MODEL_TAG
 
 _LOGGER_NAME = "ClearmlModels"
-CHECKPOINT_MODEL_TAG = "checkpoint"
 
 
-def list_clearml_checkpoint_artifacts(
-    task: Task, clearml_artifact_name: str = "model"
-) -> list[tuple[int, str]]:
-    """The (iteration, artifact name) of the task's `<clearml_artifact_name>_<N>` checkpoints, by
-    iteration (e.g. without the `model_best`)."""
-    pattern = re.compile(rf"^{re.escape(clearml_artifact_name)}_(\d+)$")
-    matched = [
-        (int(m.group(1)), name)
-        for name in task.artifacts
-        if (m := pattern.match(name)) is not None
-    ]
-    return sorted(matched)
+class _Source(IntEnum):
+    """Where a checkpoint is taken from, by preference."""
+
+    MODEL = 0  # the uploaded output model
+    ARTIFACT = 1  # the artifact of an older run
+    LOCAL_FILE = 2  # the `file://` output model of an older run, on this machine
+
+
+class ClearMLCheckpoints:
+    """
+    The checkpoints of a ClearML training task, its output models and artifacts fetched once
+    (every `task.models` queries the server).
+
+    The checkpoints are the task's output models (see `ClearMLLogWriter.save_model()`). The older
+    runs uploaded them as the task's artifacts: their output models, registered by the
+    `torch.save()` binding, either duplicate the artifacts or refer to the training machine's file
+    only (`file://`). The artifacts are named after their files as the models are: the older BC
+    runs named the artifact of `checkpoint_0050.pt` `model_50`. A checkpoint is taken from its
+    uploaded model, otherwise its artifact, and only as the last resort from its model's local
+    file: the log directory isn't unique to a run (`/tmp/aegis_gym_logs_<user>/<exp>_<alg>`), a
+    later run on this machine may have overwritten the file.
+    """
+
+    def __init__(self, task: Task) -> None:
+        self.task = task
+        self._models = _output_models(task)
+        self._artifacts = _checkpoint_artifacts(task)
+
+    def list_checkpoints(self, prefix: str = "model") -> list[tuple[int, str]]:
+        """The (iteration, name) of the available `<prefix>_<N>` checkpoints by iteration, one
+        per iteration (`checkpoint_50` or `checkpoint_0050`), e.g. without the `model_best`."""
+        pattern = re.compile(rf"^{re.escape(prefix)}_(\d+)$")
+        by_iteration: dict[int, tuple[_Source, str]] = {}
+        for name in {*self._models, *self._artifacts}:
+            match = pattern.match(name)
+            # resolved only for the matching names: it may check the model's local file
+            source = None if match is None else self._source(name)
+            if source is None:
+                continue
+            candidate = (source, name)
+            iteration = int(match.group(1))
+            by_iteration[iteration] = min(
+                by_iteration.get(iteration, candidate), candidate
+            )
+        return [
+            (iteration, name) for iteration, (_, name) in sorted(by_iteration.items())
+        ]
+
+    def __contains__(self, name: str) -> bool:
+        """Whether the checkpoint `name` (e.g. `model_best`) is available."""
+        return self._source(name) is not None
+
+    def get_local_copy(self, name: str) -> Path:
+        """The local copy of the checkpoint `name`."""
+        logger = get_logger(_LOGGER_NAME)
+        model = self._models.get(name)
+        if model is not None and _is_uploaded(model):
+            local_path = model.get_local_copy(raise_on_error=False)
+            if local_path:
+                return Path(local_path)
+            logger.warning(
+                f"Failed to download the model '{name}' ({model.id}), trying the artifact"
+            )
+        if name in self._artifacts:
+            _, artifact = self._artifacts[name]
+            local_path = artifact.get_local_copy()
+            if local_path:
+                return Path(local_path)
+        local_file = _local_file(model)
+        if local_file is not None:
+            logger.warning(
+                f"The checkpoint '{name}' of the ClearML task {self.task.id} is the local file "
+                f"{local_file} only, possibly overwritten by a later run"
+            )
+            return local_file
+        raise FileNotFoundError(
+            f"Failed to download the checkpoint '{name}' of the ClearML task {self.task.id}"
+        )
+
+    def get_input_model(self, name: str) -> InputModel:
+        """The ClearML model of the checkpoint `name`: its output model, the artifact of an older
+        run as a model (see `import_checkpoint_artifact()`)."""
+        source = self._source(name)
+        if source is None:
+            raise FileNotFoundError(
+                f"The ClearML task {self.task.id} has no checkpoint '{name}'"
+            )
+        if source == _Source.ARTIFACT:
+            artifact_name, _ = self._artifacts[name]
+            return import_checkpoint_artifact(self.task, artifact_name)
+        return InputModel(model_id=self._models[name].id)
+
+    def _source(self, name: str) -> _Source | None:
+        """Where the checkpoint `name` is taken from, None if it's not available."""
+        model = self._models.get(name)
+        if model is not None and _is_uploaded(model):
+            return _Source.MODEL
+        if name in self._artifacts:
+            return _Source.ARTIFACT
+        if _local_file(model) is not None:
+            return _Source.LOCAL_FILE
+        return None
+
+
+def _output_models(task: Task) -> dict[str, Model]:
+    """The task's output models by their names in the task (`model_100`, `model_best`, ...)."""
+    output = task.models["output"]
+    # a list of the models, also a mapping of their names
+    return dict(zip(output.keys(), output, strict=True))
+
+
+def _checkpoint_artifacts(task: Task) -> dict[str, tuple[str, Artifact]]:
+    """The (name, artifact) of the task's artifacts by the names of their files
+    (`checkpoint_0050.pt`: `checkpoint_0050`), the checkpoints' names."""
+    return {
+        _url_path(artifact.url).stem: (name, artifact)
+        for name, artifact in task.artifacts.items()
+        if artifact.url
+    }
+
+
+def _is_uploaded(model: Model) -> bool:
+    """Whether the model's file is uploaded, not a training machine's file (`file://`)."""
+    url = model.url or ""
+    return bool(url) and not url.startswith("file://")
+
+
+def _local_file(model: Model | None) -> Path | None:
+    """The model's `file://` file, if it exists on this machine."""
+    url = (model.url if model is not None else None) or ""
+    if not url.startswith("file://"):
+        return None
+    path = _url_path(url)
+    return path if path.exists() else None
+
+
+def _url_path(url: str) -> Path:
+    return Path(unquote(urlparse(url).path))
 
 
 @contextmanager
@@ -70,9 +200,9 @@ def connect_checkpoint_input_model(
 ) -> InputModel | None:
     """
     Connects the checkpoint resolved as in `resolve_checkpoint()` to the current task as its input
-    model `name`: the ClearML model `clearml_model_id` as is, otherwise the latest
-    `<clearml_artifact_name>_<N>` artifact of the task `clearml_task_id`, as a model linked to that
-    task (see `import_checkpoint_artifact()`). Failures are only logged, the training doesn't
+    model `name`: the ClearML model `clearml_model_id` as is, otherwise the model of the latest
+    `<clearml_artifact_name>_<N>` checkpoint of the task `clearml_task_id` (see
+    `ClearMLCheckpoints.get_input_model()`). Failures are only logged, the training doesn't
     depend on them.
     """
     task = Task.current_task()
@@ -83,14 +213,12 @@ def connect_checkpoint_input_model(
         if clearml_model_id is not None:
             model = InputModel(model_id=clearml_model_id)
         else:
-            source_task = Task.get_task(task_id=clearml_task_id)
-            checkpoints = list_clearml_checkpoint_artifacts(
-                source_task, clearml_artifact_name
-            )
-            if not checkpoints:
+            checkpoints = ClearMLCheckpoints(Task.get_task(task_id=clearml_task_id))
+            listed = checkpoints.list_checkpoints(clearml_artifact_name)
+            if not listed:
                 return None
-            _, artifact_name = checkpoints[-1]
-            model = import_checkpoint_artifact(source_task, artifact_name)
+            _, checkpoint_name = listed[-1]
+            model = checkpoints.get_input_model(checkpoint_name)
         # it's the model loaded from the launch args, also under the ClearML agent
         model.connect(task=task, name=name, ignore_remote_overrides=True)
     except Exception as err:  # noqa: BLE001 (the SDK and the server errors alike)
@@ -102,9 +230,10 @@ def connect_checkpoint_input_model(
 
 def import_checkpoint_artifact(source_task: Task, artifact_name: str) -> InputModel:
     """
-    The ClearML model of the checkpoint artifact `artifact_name` of the `source_task`, named and
-    described after it, in its project and linked to it as the task that created the model (with
-    the `source_task_id`, `source_task_name`, `artifact` and `iteration` metadata).
+    The ClearML model of the checkpoint artifact `artifact_name` of the `source_task` (an older
+    run, which uploaded the checkpoints as the artifacts), named and described after it, in its
+    project and linked to it as the task that created the model (with the `source_task_id`,
+    `source_task_name`, `artifact` and `iteration` metadata).
 
     The model of the artifact's URL is reused if it exists, e.g. imported by an earlier run as an
     anonymous "Imported by <task>" model, and described the same way (unless it's published).
