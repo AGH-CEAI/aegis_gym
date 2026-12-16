@@ -6,9 +6,10 @@
 env:
   env_name: "reacher_vffe"
   image_resolution: [128, 128]
-  num_obs: 263  # 7 (TCP pose) + 2 x 128 (spatial-softmax keypoints)
+  num_obs: 775  # 7 (TCP pose) + 3 cameras x 2 x 128 (spatial-softmax keypoints)
   env_specific_dict:
     camera_encoder:
+      cameras: ["scene", "tool_left", "tool_right"]
       backbone: "resnet18"
       weights: "IMAGENET1K_V1"
       last_layer: "layer2"

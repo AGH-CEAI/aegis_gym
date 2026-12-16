@@ -1,18 +1,19 @@
-# Reacher from the scene camera through a frozen visual encoder, learned attention-pool readout (VFFE sim-to-real
-# validation, envs/reacher_vffe_env.py). The camera side (frozen ResNet-18 layer2, FP16 as on the OAK-D) sends the
-# feature map z_t (128 x 28 x 28) as the observation group "z"; the actor pools it with a learned attention pool
-# (the VFFE paper's readout, enc_mem_dec.readouts:AttentionPool) and gets the TCP pose; the critic keeps the
-# privileged state. Same as presets/reacher_vffe.yaml otherwise.
-# Memory: the rollout storage keeps the map (401 kB/step in fp32), e.g. 256 envs x 24 steps = 2.5 GB.
+# Reacher from the scene and both tool cameras through a frozen visual encoder, learned attention-pool readout (VFFE
+# sim-to-real validation, envs/reacher_vffe_env.py). The camera side (frozen ResNet-18 layer2, FP16 as on the OAK-D)
+# sends the feature map z_t (128 x 28 x 28) of every camera as the observation group "z_<camera>"; the actor pools
+# each map with its own learned attention pool (the VFFE paper's readout, enc_mem_dec.readouts:AttentionPool) and
+# gets the TCP pose; the critic keeps the privileged state. Same as presets/reacher_vffe.yaml otherwise.
+# Memory: the rollout storage keeps the maps in FP16 (3 x 200 kB/step), e.g. 256 envs x 24 steps = 3.7 GB.
 # Domain randomization: image augmentation (brightness/contrast/gamma/channels ~ the LED strips)
 # and scene-camera pose jitter. Needs the enc_mem_dec package (frozen encoders,
 # readouts), installed separately like the BC memory (not a dependency of aegis_gym).
 env:
   env_name: "reacher_vffe"
   image_resolution: [128, 128]
-  num_obs: 7  # TCP pose; the feature map z (128 x 28 x 28) is a separate observation group
+  num_obs: 7  # TCP pose; the feature maps z_<camera> (128 x 28 x 28) are separate observation groups
   env_specific_dict:
     camera_encoder:
+      cameras: ["scene", "tool_left", "tool_right"]
       backbone: "resnet18"
       weights: "IMAGENET1K_V1"
       last_layer: "layer2"
@@ -29,7 +30,7 @@ rl:
   seed: 1
   use_cameras: True
   # Observations mapping
-  obs_groups: {"actor": ["policy", "z"], "critic": ["critic"]}
+  obs_groups: {"actor": ["policy", "z_scene", "z_tool_left", "z_tool_right"], "critic": ["critic"]}
 
   # Logging parameters
   save_interval: 100  # Check for potential saves every `save_interval` iterations
@@ -63,7 +64,7 @@ rl:
   policy:
     actor:
       class_name: "aegis_gym.runners.readout_model:ReadoutModel"
-      # the VFFE paper's readout: 1 learned query, 4 heads over the 28 x 28 tokens of z
+      # the VFFE paper's readout, one per camera map: 1 learned query, 4 heads over its 28 x 28 tokens
       readout_cfg:
         class_name: "enc_mem_dec.readouts:AttentionPool"
         num_heads: 4

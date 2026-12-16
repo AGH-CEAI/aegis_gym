@@ -1,15 +1,18 @@
-"""Reacher from the scene camera through a frozen visual encoder (VFFE sim-to-real validation).
+"""Reacher from the cameras through a frozen visual encoder (VFFE sim-to-real validation).
 
-The actor sees the TCP pose and ``z_t = readout(encoder(o_t))`` of the scene camera; the target pose comes from the
-image only. The critic keeps the privileged state of ``ReacherEnv`` (asymmetric actor-critic; the critic is not
+The actor sees the TCP pose and ``z_t = readout(encoder(o_t))`` of every camera in ``cameras`` (default: the scene
+camera and both tool cameras, as in ``ReacherEnv``; the tool cameras still see the box when the TCP is above it); the
+target pose comes from the images only. The critic keeps the privileged state of ``ReacherEnv`` (asymmetric actor-critic; the critic is not
 needed on the real robot). The same camera model runs in simulation and on the real station (``aegis_ros`` streams
 the RGB frame through the gRPC bridge), so the policy is deployed unchanged. The encoder is frozen and runs under
 ``inference_mode``; ``env_specific_dict["camera_encoder"]`` configures it:
 
+* ``cameras``: subset of ``scene``, ``tool_left``, ``tool_right``. One encoder (frozen, shared) for all of them.
 * ``backbone``: torchvision ResNet name (``resnet18``) truncated after ``last_layer`` (``layer2``), ImageNet weights.
 * ``readout``: ``spatial_softmax`` (keypoints, ``2C``), ``mean_pool`` (``C``), ``flatten`` (whole map as a vector),
-  or ``attention_pool``: the camera side sends the feature map ``(C, h, w)`` as the observation group ``z`` and the
-  actor pools it with a learned attention pool (``aegis_gym.runners.readout_model:ReadoutModel``, preset
+  or ``attention_pool``: the camera side sends the feature map ``(C, h, w)`` as the observation group ``z_<camera>``
+  (FP16 with ``precision: fp16``, as the camera sends it) and the actor pools every map with its own learned
+  attention pool (``aegis_gym.runners.readout_model:ReadoutModel``, preset
   ``reacher_vffe_attn``). The attention pool is learned with the policy, so it runs on the agent side, not on the
   camera; in the VFFE experiments it kept the zero-shot robustness that spatial softmax lost.
 * ``pca_stats`` / ``pca_dim``: optional fixed channel projection ``C -> d`` before the readout (the camera-side
@@ -26,7 +29,14 @@ from .reacher_env import ReacherEnv
 from .registry import register_env
 from .scene import BaseScene
 
+CAMERA_MODALITIES = {
+    "scene": Modality.CAMERA_SCENE_RGB,
+    "tool_left": Modality.CAMERA_TOOL_LEFT_RGB,
+    "tool_right": Modality.CAMERA_TOOL_RIGHT_RGB,
+}
+
 DEFAULT_CAMERA_ENCODER = {
+    "cameras": ["scene", "tool_left", "tool_right"],
     "backbone": "resnet18",
     "weights": "IMAGENET1K_V1",
     "last_layer": "layer2",
@@ -87,13 +97,30 @@ def build_camera_model(cfg: dict) -> th.nn.Module:
 @register_env("reacher_vffe")
 class ReacherVffeEnv(ReacherEnv):
     DEFAULT_MODALITIES = frozenset(
-        {Modality.TCP_POSE, Modality.OBJECT_POSE, Modality.CAMERA_SCENE_RGB}
+        {Modality.TCP_POSE, Modality.OBJECT_POSE, *CAMERA_MODALITIES.values()}
     )
 
     def __init__(self, scene: BaseScene, cfg: ExpConfig):
-        cfg_encoder = cfg.env_cfg.env_specific_dict.get("camera_encoder")
+        cfg_encoder = {
+            **DEFAULT_CAMERA_ENCODER,
+            **(cfg.env_cfg.env_specific_dict.get("camera_encoder") or {}),
+        }
+        self._set_cameras(cfg_encoder["cameras"])
         self._camera_model = build_camera_model(cfg_encoder).to(cfg.get_device())
         super().__init__(scene=scene, cfg=cfg)
+
+    def _set_cameras(self, cameras: list[str]) -> None:
+        unknown = set(cameras) - set(CAMERA_MODALITIES)
+        if not cameras or unknown:
+            raise ValueError(
+                f"cameras must be a non-empty subset of {sorted(CAMERA_MODALITIES)}, got {cameras}"
+            )
+        self._cameras = list(cameras)
+        # only the configured cameras are rendered
+        self.DEFAULT_MODALITIES = frozenset(
+            {Modality.TCP_POSE, Modality.OBJECT_POSE}
+            | {CAMERA_MODALITIES[c] for c in self._cameras}
+        )
 
     @classmethod
     def get_default_env_specific_dict(cls) -> dict:
@@ -105,30 +132,33 @@ class ReacherVffeEnv(ReacherEnv):
     @th.inference_mode()
     def encode(self, rgb: th.Tensor) -> th.Tensor:
         """``z_t`` of float RGB ``(N, 3, H, W)`` in ``[0, 1]`` (the format of ``get_camera_image``): a vector
-        ``(N, d)``, or the feature map ``(N, C, h, w)`` with the ``attention_pool`` readout."""
+        ``(N, d)`` (FP32), or the feature map ``(N, C, h, w)`` in the camera's precision with ``attention_pool``."""
         frames = (rgb.clamp(0.0, 1.0) * 255.0).round().to(th.uint8)
-        z = self._camera_model(frames).float()
-        return z if z.ndim == 4 else z.flatten(1)
+        z = self._camera_model(frames)
+        return z if z.ndim == 4 else z.float().flatten(1)
 
     def _build_agent_observations(self, obs: TensorDict) -> th.Tensor:
         critic_obs = super()._build_agent_observations(
             obs
         )  # privileged state; also sets extras["critic"]
         self.extras["observations"]["critic"] = critic_obs
-        z = self.encode(
-            obs[Modality.CAMERA_SCENE_RGB]
-        ).clone()  # leave inference mode for the policy update
-        # attention_pool: the feature map is its own group, the actor pools it
-        if z.ndim == 4:
-            self.extras["observations"]["z"] = z
+        # one encoder pass over all cameras; clone() leaves inference mode for the policy update
+        frames = th.cat([obs[CAMERA_MODALITIES[c]] for c in self._cameras])
+        zs = self.encode(frames).clone().chunk(len(self._cameras))
+        # attention_pool: every feature map is its own group z_<camera>, the actor pools them
+        if zs[0].ndim == 4:
+            for camera, z in zip(self._cameras, zs, strict=True):
+                self.extras["observations"][f"z_{camera}"] = z
             return obs[Modality.TCP_POSE]
-        return th.cat([obs[Modality.TCP_POSE], z], dim=-1)
+        return th.cat([obs[Modality.TCP_POSE], *zs], dim=-1)
 
     def _format_rslrl_observations(self, agent_obs: th.Tensor) -> TensorDict:
-        """rsl_rl groups: ``policy`` (TCP pose + z_t) and ``critic`` (privileged state); use
+        """rsl_rl groups: ``policy`` (TCP pose + z_t of the cameras) and ``critic`` (privileged state); use
         ``obs_groups: {actor: [policy], critic: [critic]}``. With the ``attention_pool`` readout ``policy`` is the TCP
-        pose and the feature map is the group ``z``: ``obs_groups: {actor: [policy, z], critic: [critic]}``."""
+        pose and every feature map is a group ``z_<camera>``:
+        ``obs_groups: {actor: [policy, z_scene, z_tool_left, z_tool_right], critic: [critic]}``."""
         groups = {"policy": agent_obs, "critic": self.extras["observations"]["critic"]}
-        if "z" in self.extras["observations"]:
-            groups["z"] = self.extras["observations"]["z"]
+        for camera in self._cameras:
+            if f"z_{camera}" in self.extras["observations"]:
+                groups[f"z_{camera}"] = self.extras["observations"][f"z_{camera}"]
         return TensorDict(groups, batch_size=self.num_envs, device=self.device)

@@ -9,7 +9,11 @@ pytest.importorskip("enc_mem_dec.frozen")
 pytest.importorskip("enc_mem_dec.readouts")
 
 from aegis_gym.config.types import Modality
-from aegis_gym.envs.reacher_vffe_env import ReacherVffeEnv, build_camera_model
+from aegis_gym.envs.reacher_vffe_env import (
+    CAMERA_MODALITIES,
+    ReacherVffeEnv,
+    build_camera_model,
+)
 
 CFG = {
     "weights": None,
@@ -56,6 +60,7 @@ def test_actor_sees_tcp_and_z_while_critic_keeps_state():
         ReacherVffeEnv
     )  # bypass the scene: only the observation assembly is tested
     env._scene = None
+    env._set_cameras(["scene"])
     env._camera_model = build_camera_model({**CFG, "readout": "mean_pool"})
     env.extras = {"observations": {}}
     n = 4
@@ -80,6 +85,7 @@ def test_actor_sees_tcp_and_z_while_critic_keeps_state():
 def test_rslrl_observations_have_policy_and_critic_groups():
     env = ReacherVffeEnv.__new__(ReacherVffeEnv)
     env._scene = None
+    env._set_cameras(["scene"])
     env._camera_model = build_camera_model({**CFG, "readout": "mean_pool"})
     env.extras, env.num_envs, env.device = {"observations": {}}, 2, "cpu"
     obs = TensorDict(
@@ -95,20 +101,43 @@ def test_rslrl_observations_have_policy_and_critic_groups():
     assert td["policy"].shape == (2, 7 + 128) and td["critic"].shape == (2, 14)
 
 
-def _fake_env(readout: str, n: int):
+def _fake_env(readout: str, n: int, cameras=("scene", "tool_left", "tool_right")):
     env = ReacherVffeEnv.__new__(ReacherVffeEnv)
     env._scene = None
+    env._set_cameras(list(cameras))
     env._camera_model = build_camera_model({**CFG, "readout": readout})
     env.extras, env.num_envs, env.device = {"observations": {}}, n, "cpu"
     obs = TensorDict(
         {
             Modality.TCP_POSE.value: th.rand(n, 7),
             Modality.OBJECT_POSE.value: th.rand(n, 7),
-            Modality.CAMERA_SCENE_RGB.value: th.rand(n, 3, 48, 48),
+            **{m.value: th.rand(n, 3, 48, 48) for m in CAMERA_MODALITIES.values()},
         },
         batch_size=[n],
     )
     return env, obs
+
+
+def test_three_cameras_by_default_and_rendered_only_when_configured():
+    env = ReacherVffeEnv.__new__(ReacherVffeEnv)
+    env._scene = None
+    env._set_cameras(["scene", "tool_left", "tool_right"])
+    assert set(CAMERA_MODALITIES.values()) <= env.DEFAULT_MODALITIES
+    env._set_cameras(["scene"])
+    assert Modality.CAMERA_TOOL_LEFT_RGB not in env.DEFAULT_MODALITIES
+    with pytest.raises(ValueError):
+        env._set_cameras(["wrist"])
+
+
+def test_vector_readout_concatenates_cameras_in_order():
+    env, obs = _fake_env("mean_pool", n=3)
+    actor = env._build_agent_observations(obs)
+    assert actor.shape == (3, 7 + 3 * 128)
+    for i, camera in enumerate(["scene", "tool_left", "tool_right"]):
+        alone = env.encode(
+            obs[CAMERA_MODALITIES[camera].value]
+        )  # batched pass == per-camera pass
+        th.testing.assert_close(actor[:, 7 + 128 * i : 7 + 128 * (i + 1)], alone)
 
 
 def test_attention_pool_camera_model_ends_at_the_feature_map():
@@ -122,10 +151,17 @@ def test_attention_pool_camera_model_ends_at_the_feature_map():
 def test_attention_pool_observation_groups():
     env, obs = _fake_env("attention_pool", n=3)
     td = env._format_rslrl_observations(env._build_agent_observations(obs))
-    assert set(td.keys()) == {"policy", "z", "critic"}
+    maps = ["z_scene", "z_tool_left", "z_tool_right"]
+    assert set(td.keys()) == {"policy", "critic", *maps}
     assert th.equal(td["policy"], obs[Modality.TCP_POSE.value])
-    assert td["z"].shape == (3, 128, 8, 8) and td["z"].dtype == th.float32
-    assert not td["z"].is_inference()  # stored in the rollout, used in the PPO update
+    for group in maps:
+        assert (
+            td[group].shape == (3, 128, 8, 8) and td[group].dtype == th.float32
+        )  # fp32 camera model
+        assert not td[
+            group
+        ].is_inference()  # stored in the rollout, used in the PPO update
+    assert not th.equal(td["z_scene"], td["z_tool_left"])
     assert td["critic"].shape == (3, 14)
 
 
@@ -155,6 +191,18 @@ def test_readout_model_from_the_attn_preset_trains_the_attention_pool():
     out = actor(td)
     assert out.shape == (4, 6)
     out.sum().backward()
-    assert actor.readout.queries.grad is not None
-    assert actor.readout.queries.grad.abs().sum() > 0
+    assert set(actor.readouts) == {
+        "z_scene",
+        "z_tool_left",
+        "z_tool_right",
+    }  # one pool per camera
+    for readout in actor.readouts.values():
+        assert readout.queries.grad is not None
+        assert readout.queries.grad.abs().sum() > 0
     assert actor.obs_dim == 7  # only the TCP pose is a 1D group
+    half = td.clone()
+    for (
+        group
+    ) in actor.readouts:  # maps stored in FP16 (the camera's precision) are accepted
+        half[group] = td[group].half()
+    th.testing.assert_close(actor(half), out.detach(), atol=1e-2, rtol=1e-2)
