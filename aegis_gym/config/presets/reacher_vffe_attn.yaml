@@ -5,7 +5,8 @@
 # privileged state. Same as presets/reacher_vffe.yaml otherwise.
 # Memory: the rollout storage keeps the map (401 kB/step in fp32), e.g. 256 envs x 24 steps = 2.5 GB.
 # Domain randomization: image augmentation (brightness/contrast/gamma/channels ~ the LED strips)
-# and scene-camera pose jitter. Needs the `vffe` extra (enc_mem_dec).
+# and scene-camera pose jitter. Needs the enc_mem_dec package (frozen encoders,
+# readouts), installed separately like the BC memory (not a dependency of aegis_gym).
 env:
   env_name: "reacher_vffe"
   image_resolution: [128, 128]

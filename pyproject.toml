@@ -28,10 +28,6 @@ sim-genesis = [
     "genesis-world>=1.4.1,<1.5.0",
     "pymeshlab>=2023.12.post3,<2024",
 ]
-vffe = [
-    # frozen visual encoders of the VFFE sim-to-real experiment (envs/reacher_vffe_env.py)
-    "enc-mem-dec",
-]
 test = [
     "pytest>=8.4.0",
     "pytest-randomly>=3.16.0",
@@ -48,6 +44,3 @@ testpaths = ["test"]
 
 [tool.uv]
 # Optional: configure uv-specific settings here
-
-[tool.uv.sources]
-enc-mem-dec = { path = "../enc_mem_dec", editable = true }

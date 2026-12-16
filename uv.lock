@@ -47,15 +47,11 @@ test = [
     { name = "pytest-randomly" },
     { name = "pyyaml" },
 ]
-vffe = [
-    { name = "enc-mem-dec" },
-]
 
 [package.metadata]
 requires-dist = [
     { name = "clearml", specifier = ">=2.1.3" },
     { name = "colorama", specifier = ">=0.4.6" },
-    { name = "enc-mem-dec", marker = "extra == 'vffe'", editable = "../enc_mem_dec" },
     { name = "genesis-world", marker = "extra == 'sim-genesis'", specifier = ">=1.4.1,<1.5.0" },
     { name = "gymnasium", specifier = ">=1.2.0,<1.3.0" },
     { name = "lark", marker = "extra == 'test'", specifier = ">=1.2.2" },
@@ -73,7 +69,7 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.67.1" },
     { name = "trimesh", specifier = ">=4.11.2" },
 ]
-provides-extras = ["sim-genesis", "vffe", "test"]
+provides-extras = ["sim-genesis", "test"]
 
 [[package]]
 name = "annotated-types"
@@ -573,28 +569,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/bc/3c/b273b76ee531557bb10d456888e34584963a808d596b81bc402b6f30893a/dracopy-2.1.0-cp313-cp313-win32.whl", hash = "sha256:b1f50a27b7be6486e77caaf53868432856e32ae744f8be95d948362558fd14af", size = 4548974, upload-time = "2026-09-17T03:21:14.281Z" },
     { url = "https://files.pythonhosted.org/packages/c5/49/d0c97d898922f3ff0b61331c7d5ccc2c70de18b2ee8e157a3eeb6ff295ab/dracopy-2.1.0-cp313-cp313-win_amd64.whl", hash = "sha256:c83236c3dc2724f4a6996dd2c6629a63d04f0648a0a622286ed3a0b030087f6c", size = 5231627, upload-time = "2026-09-17T03:21:09.918Z" },
 ]
-
-[[package]]
-name = "enc-mem-dec"
-version = "0.1.0"
-source = { editable = "../enc_mem_dec" }
-dependencies = [
-    { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
-    { name = "numpy", version = "2.4.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
-    { name = "torch" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "numpy", specifier = ">=1.26.0" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0" },
-    { name = "timm", marker = "extra == 'dev'", specifier = ">=1.0.15" },
-    { name = "timm", marker = "extra == 'pretrained'", specifier = ">=1.0.15" },
-    { name = "torch", specifier = ">=2.8.0,<2.9.0" },
-    { name = "torchvision", marker = "extra == 'dev'", specifier = ">=0.23.0,<0.24.0" },
-    { name = "torchvision", marker = "extra == 'pretrained'", specifier = ">=0.23.0,<0.24.0" },
-]
-provides-extras = ["pretrained", "dev"]
 
 [[package]]
 name = "etils"

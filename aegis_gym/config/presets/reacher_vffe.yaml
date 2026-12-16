@@ -1,7 +1,8 @@
 # Reacher from the scene camera through a frozen visual encoder (VFFE sim-to-real validation, envs/reacher_vffe_env.py).
 # The actor gets the TCP pose + z_t (frozen ResNet-18 layer2 + spatial softmax, FP16 as on the OAK-D); the critic keeps
 # the privileged state. Domain randomization: image augmentation (brightness/contrast/gamma/channels ~ the LED strips)
-# and scene-camera pose jitter. Needs the `vffe` extra (enc_mem_dec).
+# and scene-camera pose jitter. Needs the enc_mem_dec package (frozen encoders,
+# readouts), installed separately like the BC memory (not a dependency of aegis_gym).
 env:
   env_name: "reacher_vffe"
   image_resolution: [128, 128]

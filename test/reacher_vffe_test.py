@@ -4,7 +4,9 @@ import pytest
 import torch as th
 from tensordict import TensorDict
 
-pytest.importorskip("enc_mem_dec")
+# enc_mem_dec is installed separately (not a dependency of aegis_gym), with the frozen encoders and readouts
+pytest.importorskip("enc_mem_dec.frozen")
+pytest.importorskip("enc_mem_dec.readouts")
 
 from aegis_gym.config.types import Modality
 from aegis_gym.envs.reacher_vffe_env import ReacherVffeEnv, build_camera_model
