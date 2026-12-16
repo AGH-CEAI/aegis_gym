@@ -1,9 +1,9 @@
 # PPO configuration for the peg_in_hole environment, based on the
 # Isaac Lab NIST / Factory rsl_rl baselines.
 rl:
-  class_name: "OnPolicyRunner" # Number of steps per environment per iteration
-  num_steps_per_env: 48  # Number of policy updates
-  max_iterations: 1000
+  class_name: "OnPolicyRunner"
+  num_steps_per_env: 48  # Number of steps per environment per iteration
+  max_iterations: 1000  # Number of policy updates
   seed: 1
   use_cameras: False
   # Observations mapping: the critic also gets the privileged state, it never runs on the robot

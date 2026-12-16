@@ -85,7 +85,6 @@ class GenesisManipulator(BaseManipulator):
             dtype=th.float32,
             device=self.device,
         )
-        self._ft_bias: th.Tensor | None = None
         self._ft_residual_bias = th.zeros(
             (num_envs, 6), dtype=th.float32, device=self.device
         )
