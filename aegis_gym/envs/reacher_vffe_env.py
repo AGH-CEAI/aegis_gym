@@ -100,12 +100,19 @@ class ReacherVffeEnv(ReacherEnv):
         {Modality.TCP_POSE, Modality.OBJECT_POSE, *CAMERA_MODALITIES.values()}
     )
 
+    _map_dtype = (
+        th.float32
+    )  # dtype of the feature maps in the observations (and the rollout storage)
+
     def __init__(self, scene: BaseScene, cfg: ExpConfig):
         cfg_encoder = {
             **DEFAULT_CAMERA_ENCODER,
             **(cfg.env_cfg.env_specific_dict.get("camera_encoder") or {}),
         }
         self._set_cameras(cfg_encoder["cameras"])
+        # the camera computes in FP16 and sends FP16 maps: storing them in FP16 is exact and halves the rollout memory
+        if cfg_encoder["precision"] == "fp16":
+            self._map_dtype = th.float16
         self._camera_model = build_camera_model(cfg_encoder).to(cfg.get_device())
         super().__init__(scene=scene, cfg=cfg)
 
@@ -135,7 +142,7 @@ class ReacherVffeEnv(ReacherEnv):
         ``(N, d)`` (FP32), or the feature map ``(N, C, h, w)`` in the camera's precision with ``attention_pool``."""
         frames = (rgb.clamp(0.0, 1.0) * 255.0).round().to(th.uint8)
         z = self._camera_model(frames)
-        return z if z.ndim == 4 else z.float().flatten(1)
+        return z.to(self._map_dtype) if z.ndim == 4 else z.float().flatten(1)
 
     def _build_agent_observations(self, obs: TensorDict) -> th.Tensor:
         critic_obs = super()._build_agent_observations(

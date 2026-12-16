@@ -162,6 +162,11 @@ def test_attention_pool_observation_groups():
             group
         ].is_inference()  # stored in the rollout, used in the PPO update
     assert not th.equal(td["z_scene"], td["z_tool_left"])
+    env._map_dtype = (
+        th.float16
+    )  # precision fp16: the maps are stored as the camera sends them
+    td = env._format_rslrl_observations(env._build_agent_observations(obs))
+    assert all(td[group].dtype == th.float16 for group in maps)
     assert td["critic"].shape == (3, 14)
 
 
