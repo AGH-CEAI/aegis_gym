@@ -3,12 +3,12 @@
 The peg and the board with the hole, as URDF (collision from box primitives, visual from the STL) and STL (visual,
 3D printing). Like the Push-T tee in `../push_t/`, the envs load the files from this folder.
 
-| File | What |
-|------|------|
-| `nominal.yaml` | **The only file to edit**: the dimensions, in metres and kilograms |
-| `peg.urdf`, `peg.stl` | the peg: 25 x 25 x 80 mm, 40 g |
+| File                      | What                                                                                                          |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `nominal.yaml`            | **The only file to edit**: the dimensions, in metres and kilograms                                            |
+| `peg.urdf`, `peg.stl`     | the peg: 25 x 25 x 80 mm, 40 g                                                                                |
 | `board.urdf`, `board.stl` | the board: 249 x 69 x 30 mm, four 25 mm deep holes of 2.0 / 1.5 / 1.0 / 0.5 mm clearance per side, 5 mm floor |
-| `params.yaml` | the parameters the files were generated from |
+| `params.yaml`             | the parameters the files were generated from                                                                  |
 
 The URDF, STL and `params.yaml` files are generated: do not edit them by hand.
 
