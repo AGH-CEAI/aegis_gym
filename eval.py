@@ -1,4 +1,5 @@
 import copy
+import dataclasses
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -21,9 +22,13 @@ from aegis_gym.config import (
     parse_arguments,
 )
 from aegis_gym.config.types import (
+    IMAGE_MODALITIES,
     POLICY_PREVIEW_SEEDS,
     Algorithm,
+    CameraDropoutCfg,
+    CutoutCfg,
     ExpConfig,
+    ImageAugCfg,
 )
 from aegis_gym.envs import BaseEnv
 from aegis_gym.envs.wrappers import ObsPreviewEnvWrapper, VisionAugEnvWrapper
@@ -72,6 +77,11 @@ def main():
         argv=args, device=device, task=task, source_task_id=get_source_task_id(args)
     )
     cfg: ExpConfig = ConfigManager.get_config()
+    if args.eval_tee_color:
+        cfg, name = apply_eval_tee_color(cfg, args.eval_tee_color)
+        logger.info(
+            f"Evaluating with the tee rendered {name}: {cfg.env_cfg.env_specific_dict['tee_color']}"
+        )
 
     env: BaseEnv = create_env(cfg)
 
@@ -157,6 +167,56 @@ def preview_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     logger.info(f"Previews reported to: {target.get_output_log_web_page()}")
 
 
+# the tee-colour randomization palette of push_t (black, green)
+TEE_COLORS = {"black": (0.02, 0.02, 0.02), "green": (0.1, 0.6, 0.15)}
+
+
+def parse_tee_color(spec: str) -> tuple[str, tuple[float, float, float]]:
+    """`--eval-tee-color`: a palette name or `r,g,b` in [0, 1] -> (the name in the titles, the colour)."""
+    if spec in TEE_COLORS:
+        return spec, TEE_COLORS[spec]
+    try:
+        rgb = tuple(float(v) for v in spec.split(","))
+    except ValueError:
+        rgb = ()
+    if len(rgb) != 3 or not all(0.0 <= v <= 1.0 for v in rgb):
+        raise ValueError(
+            f"--eval-tee-color: {list(TEE_COLORS)} or r,g,b in [0, 1], got {spec!r}"
+        )
+    return "rgb" + "_".join(f"{v:g}" for v in rgb), rgb
+
+
+def apply_eval_tee_color(cfg: ExpConfig, spec: str) -> tuple[ExpConfig, str]:
+    """Renders the tee in `spec`'s colour in every episode (before the env is created): the config
+    to create the env from and the colour's name."""
+    from types import SimpleNamespace
+
+    name, rgb = parse_tee_color(spec)
+    orig_env_dict = cfg.env_cfg.env_specific_dict
+    if "tee_color" not in orig_env_dict:
+        raise ValueError("--eval-tee-color needs an env with `tee_color` (push_t)")
+    env_dict = dict(orig_env_dict)
+    env_dict["tee_color"] = list(rgb)
+    render_color = env_dict.get("tee_render_color")
+    if render_color is not None and (sum(render_color) / len(render_color)) < 0.1:
+        # not changed here: the training rendered with the same colour, a change would shift the
+        # evaluated image distribution; the recolouring amplifies the 8-bit shading of a dark render
+        get_logger("Eval").warning(
+            f"tee_render_color={list(render_color)} is very dark: the --eval-tee-color recolouring "
+            "amplifies its 8-bit shading quantization (train with a neutral grey, e.g. 0.5)."
+        )
+    if dataclasses.is_dataclass(cfg.env_cfg):
+        env_cfg = dataclasses.replace(cfg.env_cfg, env_specific_dict=env_dict)
+    else:
+        env_cfg = SimpleNamespace(
+            **(vars(cfg.env_cfg) | {"env_specific_dict": env_dict})
+        )
+    # the domain randomization would otherwise recolour the tee per episode
+    object_color = dataclasses.replace(cfg.dr_cfg.object_color, enabled=False)
+    dr_cfg = dataclasses.replace(cfg.dr_cfg, object_color=object_color)
+    return dataclasses.replace(cfg, env_cfg=env_cfg, dr_cfg=dr_cfg), name
+
+
 def get_eval_target_task(args: LaunchArgs) -> Task:
     """The ClearML training task whose checkpoints are evaluated (`--evaluate-checkpoints`)."""
     is_rl = args.algorithm == Algorithm.RL
@@ -187,10 +247,27 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         num_episodes = DEFAULT_FINAL_EVAL_EPISODES
 
     is_bc = args.algorithm == Algorithm.BC
-    if is_bc and args.eval_dr_seed is not None and cfg.dr_cfg.enabled:
+    condition = ""
+    if is_bc and args.eval_camera_blackout:
+        if args.eval_dr_seed is not None:
+            raise ValueError(
+                "`--eval-camera-blackout` runs in the nominal domain, without `--eval-dr-seed`."
+            )
+        env = VisionAugEnvWrapper(
+            env=env,
+            cfg_image_aug=camera_blackout_aug(
+                args.eval_camera_blackout, args.eval_blackout_fill or "color"
+            ),
+            cfg_env=cfg.env_cfg,
+        )
+        condition = f"blackout_{args.eval_camera_blackout}"
+    elif is_bc and args.eval_dr_seed is not None and cfg.dr_cfg.enabled:
         env = VisionAugEnvWrapper(
             env=env, cfg_image_aug=cfg.dr_cfg.image_aug, cfg_env=cfg.env_cfg
         )
+    if args.eval_tee_color:
+        tee = f"tee_{parse_tee_color(args.eval_tee_color)[0]}"
+        condition = f"{condition}_{tee}" if condition else tee
     evaluator = create_policy_evaluator(
         env=env,
         cfg=cfg,
@@ -200,6 +277,8 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
         report_task=target,
         # per task: the evaluations of several tasks in one experiment don't overwrite each other
         out_dir=Path(cfg.logger_cfg.local_log_dir) / "policy_eval" / target.id,
+        condition=condition,
+        tag=args.eval_tag or "",
     )
     if evaluator is None:
         raise RuntimeError("The policy evaluation isn't available for this setup.")
@@ -244,6 +323,25 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
             )
         target.flush(wait_for_uploads=True)
     logger.info(f"Evaluation reported to: {target.get_output_log_web_page()}")
+
+
+def camera_blackout_aug(camera: str, fill: str) -> ImageAugCfg:
+    """Only `camera` replaced (`fill`) for whole episodes, no other image augmentation."""
+    if camera not in {m.value for m in IMAGE_MODALITIES}:
+        raise ValueError(
+            f"Unknown camera '{camera}', available: {[m.value for m in IMAGE_MODALITIES]}"
+        )
+    return ImageAugCfg(
+        enabled=True,
+        brightness_jitter=0.0,
+        contrast_jitter=0.0,
+        gaussian_noise_std=0.0,
+        gamma_range=0.0,
+        channel_jitter=0.0,
+        blur_prob=0.0,
+        cutout=CutoutCfg(prob=0.0),
+        camera_dropout=CameraDropoutCfg(prob=1.0, fill=fill, cameras=[camera]),
+    )
 
 
 def make_checkpoint_runner_loader(

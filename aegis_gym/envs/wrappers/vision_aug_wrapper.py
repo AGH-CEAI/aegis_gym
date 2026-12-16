@@ -4,9 +4,16 @@ import torch as th
 import torch.nn.functional as F
 from tensordict import TensorDict
 
-from aegis_gym.config.types import IMAGE_MODALITIES, EnvCfg, ImageAugCfg, Modality
+from aegis_gym.config.types import (
+    IMAGE_MODALITIES,
+    CameraName,
+    EnvCfg,
+    ImageAugCfg,
+    Modality,
+)
 
 from ..base_env import BaseEnv, ResetReturn, StepReturn
+from ..utils.push_t_visibility import project_points
 from .base_wrapper import BaseEnvWrapper
 
 
@@ -21,10 +28,14 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         self.image_resolution = cfg_env.image_resolution
         self.device = env.device
         self._aug_profile: dict[str, th.Tensor] = self._init_aug_profile()
+        self._episode_steps = th.zeros(self.num_envs, dtype=th.long, device=self.device)
+        self._last_frames: dict[
+            int, th.Tensor
+        ] = {}  # per camera, for the `freeze` dropout
+        self._last_frames_valid: dict[int, th.Tensor] = {}
 
     def get_observations(self) -> TensorDict:
         obs = self.get_modality_observations()
-        obs = self._augment(obs)
         agent_obs = self._build_agent_observations(obs)
         return self._format_rslrl_observations(agent_obs)
 
@@ -40,9 +51,9 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         if not image_keys:
             return obs
 
-        images = obs.select(*image_keys)
-        augmented = images.apply(self._apply_image_augmentation)
-        obs.update(augmented)
+        for key in image_keys:
+            camera = IMAGE_MODALITIES.index(Modality(key))
+            obs[key] = self._apply_image_augmentation(obs[key], camera)
         return obs
 
     def reset(self) -> ResetReturn:
@@ -62,6 +73,13 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
 
     def step(self, actions: th.Tensor) -> StepReturn:
         res = self._env.step(actions)
+        # the env resets its ended episodes itself (its own `apply_domain_randomization()`, not this one)
+        self._episode_steps += 1
+        ended = res[2].bool().nonzero().flatten()
+        if len(ended):
+            self._resample_aug_profile(ended)
+        if self._aug_profile and self._cfg.cutout.resample == "step":
+            self._aug_profile |= self._sample_cutouts(self.num_envs)
         return res
 
     def _init_aug_profile(self) -> dict[str, th.Tensor]:
@@ -75,11 +93,10 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             "gamma_range": th.zeros(N, device=self.device),
             "blur_active": th.zeros(N, dtype=th.bool, device=self.device),
             "channel_jitter": th.zeros(N, 3, device=self.device),
-            "cutout_active": th.zeros(N, dtype=th.bool, device=self.device),
-            "cutout_y": th.zeros(N, dtype=th.long, device=self.device),
-            "cutout_x": th.zeros(N, dtype=th.long, device=self.device),
-            "cutout_h": th.zeros(N, dtype=th.long, device=self.device),
-            "cutout_w": th.zeros(N, dtype=th.long, device=self.device),
+            **self._sample_cutouts(N),
+            **self._sample_camera_dropout(N),
+            **self._sample_arm_distractors(N),
+            **self._sample_target_occlusion(N),
         }
 
     def _resample_aug_profile(self, envs_idx: th.Tensor) -> None:
@@ -88,20 +105,26 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         n = len(envs_idx)
         dev = self.device
 
-        def sample(max_val: float) -> th.Tensor:
-            active = th.rand(n, device=dev) < 0.5
-            return active.float() * (th.rand(n, device=dev) * max_val)
+        def sample_signed(max_val: float) -> th.Tensor:
+            active = (th.rand(n, device=dev) < 0.5).float()
+            return active * (th.rand(n, device=dev) * 2.0 - 1.0) * max_val
 
-        self._aug_profile["brightness_jitter"][envs_idx] = sample(
+        def sample_positive(max_val: float) -> th.Tensor:
+            active = (th.rand(n, device=dev) < 0.5).float()
+            return active * (th.rand(n, device=dev) * max_val)
+
+        self._aug_profile["brightness_jitter"][envs_idx] = sample_signed(
             self._cfg.brightness_jitter
         )
-        self._aug_profile["contrast_jitter"][envs_idx] = sample(
+        self._aug_profile["contrast_jitter"][envs_idx] = sample_signed(
             self._cfg.contrast_jitter
         )
-        self._aug_profile["gaussian_noise_std"][envs_idx] = sample(
+        self._aug_profile["gaussian_noise_std"][envs_idx] = sample_positive(
             self._cfg.gaussian_noise_std
         )
-        self._aug_profile["gamma_range"][envs_idx] = sample(self._cfg.gamma_range)
+        self._aug_profile["gamma_range"][envs_idx] = sample_signed(
+            self._cfg.gamma_range
+        )
         self._aug_profile["blur_active"][envs_idx] = (
             th.rand(n, device=dev) < self._cfg.blur_prob
         )
@@ -112,26 +135,229 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             active * (th.rand(n, 3, device=dev) * 2.0 - 1.0) * ch
         )
 
-        cutout_cfg = self._cfg.cutout
-        prob = cutout_cfg.prob
-        min_sz = cutout_cfg.min_size
-        max_sz = cutout_cfg.max_size
-        H, W = self.image_resolution
+        drawn = (
+            self._sample_cutouts(n)
+            | self._sample_camera_dropout(n)
+            | self._sample_arm_distractors(n)
+            | self._sample_target_occlusion(n)
+        )
+        for key, value in drawn.items():
+            self._aug_profile[key][envs_idx] = value
+        self._episode_steps[envs_idx] = 0
+        for valid in self._last_frames_valid.values():
+            valid[envs_idx] = False
 
-        active = th.rand(n, device=dev) < prob
-        self._aug_profile["cutout_active"][envs_idx] = active
+    def _sample_cutouts(self, n: int) -> dict[str, th.Tensor]:
+        """
+        The cut-out boxes of `n` envs: [n, P, K] (P cameras with `per_camera`, else 1; K = `count`)
+        activity, corners and sizes [px], [n, P, K, 3] fill colours.
+        """
+        cfg = self._cfg.cutout
+        dev = self.device
+        W, H = self.image_resolution
+        shape = (n, len(IMAGE_MODALITIES) if cfg.per_camera else 1, cfg.count)
+        num_boxes = th.randint(1, cfg.count + 1, shape[:2] + (1,), device=dev)
+        active = (th.rand(shape[:2] + (1,), device=dev) < cfg.prob) & (
+            th.arange(cfg.count, device=dev) < num_boxes
+        )
+        hs = th.randint(cfg.min_size, cfg.max_size + 1, shape, device=dev).clamp(max=H)
+        ws = th.randint(cfg.min_size, cfg.max_size + 1, shape, device=dev).clamp(max=W)
+        return {
+            "cutout_active": active,
+            "cutout_h": hs,
+            "cutout_w": ws,
+            "cutout_y": (th.rand(shape, device=dev) * (H - hs + 1)).long(),
+            "cutout_x": (th.rand(shape, device=dev) * (W - ws + 1)).long(),
+            "cutout_color": th.rand(shape + (3,), device=dev),
+        }
 
-        hs = th.randint(min_sz, max_sz + 1, (n,), device=dev)
-        ws = th.randint(min_sz, max_sz + 1, (n,), device=dev)
-        ys = (th.rand(n, device=dev) * (H - hs).clamp(min=1)).long()
-        xs = (th.rand(n, device=dev) * (W - ws).clamp(min=1)).long()
+    def _sample_camera_dropout(self, n: int) -> dict[str, th.Tensor]:
+        """The camera drops of `n` envs: [n, P] (P cameras) activity, start and length [steps], [n, P, 3] fill colours."""
+        cfg = self._cfg.camera_dropout
+        dev = self.device
+        shape = (n, len(IMAGE_MODALITIES))
+        may_drop = th.tensor(
+            [not cfg.cameras or m.value in cfg.cameras for m in IMAGE_MODALITIES],
+            device=dev,
+        )
+        return {
+            "dropout_active": (th.rand(shape, device=dev) < cfg.prob) & may_drop,
+            "dropout_start": th.randint(0, cfg.max_start_steps + 1, shape, device=dev),
+            "dropout_steps": th.randint(
+                cfg.min_steps, cfg.max_steps + 1, shape, device=dev
+            ),
+            "dropout_color": th.rand(shape + (3,), device=dev),
+        }
 
-        self._aug_profile["cutout_h"][envs_idx] = hs
-        self._aug_profile["cutout_w"][envs_idx] = ws
-        self._aug_profile["cutout_y"][envs_idx] = ys
-        self._aug_profile["cutout_x"][envs_idx] = xs
+    def _sample_target_occlusion(self, n: int) -> dict[str, th.Tensor]:
+        """The goal boxes of `n` envs: [n] activity, side [px], start and length [steps]; [n, 2] offset [px], [n, 3] colour."""
+        cfg = self._cfg.target_occlusion
+        dev = self.device
+        return {
+            "target_active": th.rand(n, device=dev) < cfg.prob,
+            "target_size": th.randint(cfg.size[0], cfg.size[1] + 1, (n,), device=dev),
+            "target_offset": th.randint(
+                -cfg.offset, cfg.offset + 1, (n, 2), device=dev
+            ),
+            "target_start": th.randint(0, cfg.max_start_steps + 1, (n,), device=dev),
+            "target_steps": th.randint(
+                cfg.min_steps, cfg.max_steps + 1, (n,), device=dev
+            ),
+            "target_color": th.rand(n, 3, device=dev),
+        }
 
-    def _apply_image_augmentation(self, im: th.Tensor) -> th.Tensor:
+    def _apply_target_occlusion(self, im: th.Tensor, camera: int) -> th.Tensor:
+        cfg = self._cfg.target_occlusion
+        prof = self._aug_profile
+        name = IMAGE_MODALITIES[camera].value
+        goal = getattr(self._env, "goal_pose", None)
+        if name not in cfg.cameras or goal is None or not prof["target_active"].any():
+            return im
+        t = self._episode_steps
+        start, steps = prof["target_start"], prof["target_steps"]
+        on = prof["target_active"] & (t >= start) & ((steps <= 0) | (t < start + steps))
+        if not on.any():
+            return im
+        _N, C, H, W = im.shape
+        transform, fov, (width, height) = self._env.get_camera_view(CameraName(name))
+        pixels, in_front = project_points(
+            transform, goal[:, None, :3], fov, width, height
+        )
+        scale = th.tensor([W / width, H / height], device=im.device)
+        centre = pixels[:, 0] * scale + prof["target_offset"]  # [N, 2] (column, row)
+        half = prof["target_size"].float() / 2
+        cols = th.arange(W, device=im.device).view(1, 1, W)
+        rows = th.arange(H, device=im.device).view(1, H, 1)
+        in_box = (
+            ((cols - centre[:, 0, None, None]).abs() <= half[:, None, None])
+            & ((rows - centre[:, 1, None, None]).abs() <= half[:, None, None])
+            & (on & in_front[:, 0])[:, None, None]
+        ).unsqueeze(1)  # [N, 1, H, W]
+        if cfg.fill == "black":
+            replacement = th.zeros_like(im)
+        elif cfg.fill == "color":
+            replacement = prof["target_color"][:, :C, None, None].expand_as(im)
+        elif cfg.fill == "noise":
+            replacement = th.rand_like(im)
+        else:
+            raise ValueError(
+                f"Unknown target occlusion fill '{cfg.fill}', available: black, color, noise"
+            )
+        return th.where(in_box, replacement, im)
+
+    def _sample_arm_distractors(self, n: int) -> dict[str, th.Tensor]:
+        """[n, K] activity, anchor link, width [px], grey level; [n, K, 3] anchor offset and segment [m]."""
+        cfg = self._cfg.arm_distractors
+        dev = self.device
+        shape = (n, cfg.count)
+
+        def uniform(low_high: list[float], size: tuple) -> th.Tensor:
+            low, high = low_high
+            return low + (high - low) * th.rand(size, device=dev)
+
+        num = th.randint(1, cfg.count + 1, (n, 1), device=dev)
+        direction = th.randn(shape + (3,), device=dev)
+        # sagging sideways rather than straight down (a vertical segment is a dot in the top-down scene camera)
+        direction[..., 2] = -0.5 * direction[..., 2].abs()
+        direction = direction / direction.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        return {
+            "distr_active": (th.rand((n, 1), device=dev) < cfg.prob)
+            & (th.arange(cfg.count, device=dev) < num),
+            "distr_link": th.randint(len(cfg.links), shape, device=dev),
+            "distr_offset": uniform([-cfg.offset, cfg.offset], shape + (3,)),
+            "distr_segment": direction * uniform(cfg.length, shape).unsqueeze(-1),
+            "distr_width": th.randint(
+                cfg.width[0], cfg.width[1] + 1, shape, device=dev
+            ),
+            "distr_value": uniform(cfg.value, shape),
+        }
+
+    def _apply_arm_distractors(self, im: th.Tensor, camera: int) -> th.Tensor:
+        cfg = self._cfg.arm_distractors
+        prof = self._aug_profile
+        name = IMAGE_MODALITIES[camera].value
+        if name not in cfg.cameras or not prof["distr_active"].any():
+            return im
+        _N, _C, H, W = im.shape
+        links = self._env.get_robot_link_positions(cfg.links)  # [N, L, 3]
+        index = prof["distr_link"].unsqueeze(-1).expand(-1, -1, 3)
+        start = th.gather(links, 1, index) + prof["distr_offset"]
+        end = start + prof["distr_segment"]
+        transform, fov, (width, height) = self._env.get_camera_view(CameraName(name))
+        K = start.shape[1]
+        pixels, in_front = project_points(
+            transform, th.cat([start, end], dim=1), fov, width, height
+        )
+        scale = th.tensor([W / width, H / height], device=im.device)
+        a, b = (pixels * scale).split(K, dim=1)  # [N, K, 2] (column, row) in this image
+        visible = prof["distr_active"] & in_front[:, :K] & in_front[:, K:]
+        cols, rows = th.meshgrid(
+            th.arange(W, device=im.device),
+            th.arange(H, device=im.device),
+            indexing="xy",
+        )
+        grid = th.stack([cols, rows], dim=-1).float()  # [H, W, 2]
+        ab = (b - a)[:, :, None, None]
+        ap = grid - a[:, :, None, None]
+        t = ((ap * ab).sum(-1) / (ab * ab).sum(-1).clamp(min=1e-6)).clamp(0.0, 1.0)
+        distance = (ap - t.unsqueeze(-1) * ab).norm(
+            dim=-1
+        )  # [N, K, H, W] to the segment
+        on = (distance <= prof["distr_width"][:, :, None, None] / 2) & visible[
+            :, :, None, None
+        ]
+        for k in range(K):  # later ones on top
+            im = th.where(
+                on[:, k : k + 1], prof["distr_value"][:, k, None, None, None], im
+            )
+        return im
+
+    def _apply_camera_dropout(self, im: th.Tensor, camera: int) -> th.Tensor:
+        prof = self._aug_profile
+        start, steps = (
+            prof["dropout_start"][:, camera],
+            prof["dropout_steps"][:, camera],
+        )
+        t = self._episode_steps
+        dropped = (
+            prof["dropout_active"][:, camera]
+            & (t >= start)
+            & ((steps <= 0) | (t < start + steps))
+        )
+        fill = self._cfg.camera_dropout.fill
+        if fill == "freeze":
+            last = self._last_frames.get(camera)
+            valid = self._last_frames_valid.get(camera)
+            if last is None or last.shape != im.shape:
+                last = self._last_frames[camera] = im.clone()
+                valid = self._last_frames_valid[camera] = th.zeros(
+                    im.shape[0], dtype=th.bool, device=im.device
+                )
+            use_frozen = dropped & valid
+            last.copy_(th.where(use_frozen.view(-1, 1, 1, 1), last, im))
+            valid.logical_or_(~dropped)
+            return th.where(
+                use_frozen.view(-1, 1, 1, 1),
+                last,
+                th.where(dropped.view(-1, 1, 1, 1), th.zeros_like(im), im),
+            )
+        if not dropped.any():
+            return im
+        if fill == "black":
+            replacement = th.zeros_like(im)
+        elif fill == "color":
+            replacement = prof["dropout_color"][
+                :, camera, : im.shape[1], None, None
+            ].expand_as(im)
+        elif fill == "noise":
+            replacement = th.rand_like(im)
+        else:
+            raise ValueError(
+                f"Unknown camera dropout fill '{fill}', available: black, color, noise, freeze"
+            )
+        return th.where(dropped.view(-1, 1, 1, 1), replacement, im)
+
+    def _apply_image_augmentation(self, im: th.Tensor, camera: int = 0) -> th.Tensor:
         aug = self._cfg
         if not aug.enabled:
             return im
@@ -140,44 +366,41 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         device = self.device
         prof = self._aug_profile
 
-        def sample_magnitude(key: str, shape: tuple) -> th.Tensor:
-            """Magnitude in [0, max_val]; sign is re-sampled each frame for variety."""
-            mag = (
-                prof[key].view(shape)
-                if prof
-                else th.rand(shape, device=device) * getattr(aug, key)
-            )
-            return mag * (th.rand(shape, device=device) * 2.0 - 1.0)
-
         def sample_signed(key: str, shape: tuple) -> th.Tensor:
-            """Already a signed delta in the profile (channel_jitter)."""
+            """Signed delta: fixed per episode when `per_episode_aug`, else per frame."""
             if prof:
                 return prof[key].view(shape)
             return (th.rand(shape, device=device) * 2.0 - 1.0) * getattr(aug, key)
 
+        def sample_positive(key: str, shape: tuple) -> th.Tensor:
+            """Non-negative magnitude: fixed per episode when `per_episode_aug`, else per frame."""
+            if prof:
+                return prof[key].view(shape)
+            return th.rand(shape, device=device) * getattr(aug, key)
+
         # -- Brightness --
-        b_delta = sample_magnitude("brightness_jitter", (N, 1, 1, 1))
+        b_delta = sample_signed("brightness_jitter", (N, 1, 1, 1))
         if b_delta.abs().any():
             im = im * (1.0 + b_delta)
 
-        # -- Per-channel jitter (signed delta, no re-sampling) --
+        # -- Per-channel jitter --
         ch_delta = sample_signed("channel_jitter", (N, C, 1, 1))
         if ch_delta.abs().any():
             im = im * (1.0 + ch_delta)
 
         # -- Contrast --
-        c_delta = sample_magnitude("contrast_jitter", (N, 1, 1, 1))
+        c_delta = sample_signed("contrast_jitter", (N, 1, 1, 1))
         if c_delta.abs().any():
             mean = im.mean(dim=(1, 2, 3), keepdim=True)
             im = (im - mean) * (1.0 + c_delta) + mean
 
-        # -- Gaussian noise (magnitude only, always additive) --
-        noise_std = sample_magnitude("gaussian_noise_std", (N, 1, 1, 1)).abs()
+        # -- Gaussian noise (magnitude fixed per episode, pixel noise drawn per frame) --
+        noise_std = sample_positive("gaussian_noise_std", (N, 1, 1, 1))
         if noise_std.any():
             im = im + th.randn_like(im) * noise_std
 
         # -- Gamma --
-        g_delta = sample_magnitude("gamma_range", (N, 1, 1, 1))
+        g_delta = sample_signed("gamma_range", (N, 1, 1, 1))
         if g_delta.abs().any():
             im = im.clamp(1e-6, 1.0).pow(1.0 + g_delta)
 
@@ -192,8 +415,17 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             im = th.where(blur_active.view(N, 1, 1, 1), blurred, im)
 
         # -- Cutout --
-        if aug.cutout.prob > 0.0 or (prof and prof["cutout_active"].any()):
-            im = self._apply_cutout(im)
+        if prof and aug.arm_distractors.prob > 0.0:
+            im = self._apply_arm_distractors(im, camera)
+
+        if aug.cutout.prob > 0.0:
+            im = self._apply_cutout(im, camera)
+
+        if prof and aug.target_occlusion.prob > 0.0:
+            im = self._apply_target_occlusion(im, camera)
+
+        if prof and aug.camera_dropout.prob > 0.0:
+            im = self._apply_camera_dropout(im, camera)
 
         return im.clamp(0.0, 1.0)
 
@@ -215,46 +447,34 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         pad = kernel_size // 2
         return F.conv2d(im, kernel, padding=pad, groups=C)
 
-    def _apply_cutout(self, im: th.Tensor) -> th.Tensor:
-        N, _C, H, W = im.shape
-        device = im.device
-        prof = self._aug_profile
-
-        # --- Resolve box coordinates (profile replay or fresh sample) ---
-        if prof and "cutout_active" in prof:
-            # Replay per-episode profile (already on correct device)
-            active = prof["cutout_active"]  # (N,) bool
-            hs = prof["cutout_h"]  # (N,) long
-            ws = prof["cutout_w"]  # (N,) long
-            ys = prof["cutout_y"]  # (N,) long
-            xs = prof["cutout_x"]  # (N,) long
-        else:
-            if not prof:
-                return im  # DR disabled / no per-episode aug
-            cutout_cfg = self._cfg.cutout
-            active = th.rand(N, device=device) < cutout_cfg.prob
-            hs = th.randint(
-                cutout_cfg.min_size, cutout_cfg.max_size + 1, (N,), device=device
-            )
-            ws = th.randint(
-                cutout_cfg.min_size, cutout_cfg.max_size + 1, (N,), device=device
-            )
-            ys = (th.rand(N, device=device) * (H - hs).clamp(min=1)).long()
-            xs = (th.rand(N, device=device) * (W - ws).clamp(min=1)).long()
-
+    def _apply_cutout(self, im: th.Tensor, camera: int) -> th.Tensor:
+        N, C, H, W = im.shape
+        boxes = self._aug_profile if self._aug_profile else self._sample_cutouts(N)
+        p = camera if self._cfg.cutout.per_camera else 0
+        active = boxes["cutout_active"][:, p]  # [N, K]
         if not active.any():
             return im
-
-        # --- Build vectorized binary mask: 0 = zeroed region ---
-        row_idx = th.arange(H, device=device).view(1, H, 1)  # (1, H, 1)
-        col_idx = th.arange(W, device=device).view(1, 1, W)  # (1, 1, W)
-
+        ys, xs = boxes["cutout_y"][:, p], boxes["cutout_x"][:, p]
+        hs, ws = boxes["cutout_h"][:, p], boxes["cutout_w"][:, p]
+        rows = th.arange(H, device=im.device).view(1, 1, H, 1)
+        cols = th.arange(W, device=im.device).view(1, 1, 1, W)
         in_box = (
-            (row_idx >= ys.view(N, 1, 1))
-            & (row_idx < (ys + hs).view(N, 1, 1))
-            & (col_idx >= xs.view(N, 1, 1))
-            & (col_idx < (xs + ws).view(N, 1, 1))
-        )  # (N, H, W)
-
-        mask = ~(in_box & active.view(N, 1, 1))  # (N, H, W)
-        return im * mask.unsqueeze(1)  # broadcast over C
+            (rows >= ys[..., None, None])
+            & (rows < (ys + hs)[..., None, None])
+            & (cols >= xs[..., None, None])
+            & (cols < (xs + ws)[..., None, None])
+            & active[..., None, None]
+        )  # [N, K, H, W]
+        fill = self._cfg.cutout.fill
+        if fill == "black":
+            return im * ~in_box.any(dim=1, keepdim=True)
+        if fill == "noise":
+            return th.where(in_box.any(dim=1, keepdim=True), th.rand_like(im), im)
+        if fill == "color":
+            colors = boxes["cutout_color"][:, p]  # [N, K, 3]
+            for k in range(in_box.shape[1]):  # later boxes on top
+                im = th.where(in_box[:, k : k + 1], colors[:, k, :C, None, None], im)
+            return im
+        raise ValueError(
+            f"Unknown cut-out fill '{fill}', available: black, color, noise"
+        )

@@ -64,6 +64,10 @@ class LaunchArgs:
     evaluate_checkpoints: bool | None = None
     eval_episodes: int | None = None
     eval_dr_seed: int | None = None
+    eval_camera_blackout: str | None = None
+    eval_blackout_fill: str | None = None
+    eval_tag: str | None = None
+    eval_tee_color: str | None = None
 
     def get_raw_args(self) -> Any:
         return self._args_raw
@@ -295,6 +299,39 @@ def parse_arguments(
         ),
     )
 
+    p.add_argument(
+        "--eval-camera-blackout",
+        default=None,
+        help=(
+            "With `--evaluate-checkpoints`: this camera (e.g. `cam_scene`) replaced in every episode "
+            "(`--eval-blackout-fill`), the policy not told; reported as `..._blackout_<camera>` with "
+            "the gPoE gate weights (`gate_weight_<modality>`). The nominal domain only."
+        ),
+    )
+    p.add_argument(
+        "--eval-blackout-fill",
+        default=None,
+        help="With `--eval-camera-blackout`: black, color (a solid colour per episode; default) or noise.",
+    )
+    p.add_argument(
+        "--eval-tee-color",
+        default=None,
+        help=(
+            "With `--evaluate-checkpoints`: the tee rendered in this colour in every episode (push_t, "
+            "`green`, `black` or `r,g,b` in [0, 1]; the tee-colour randomization off), reported as "
+            "`..._tee_<name>`. Combines with `--eval-dr-seed` / `--eval-camera-blackout`."
+        ),
+    )
+    p.add_argument(
+        "--eval-tag",
+        default=None,
+        help=(
+            "With `--evaluate-checkpoints`: appended to the reported titles (`..._<tag>`), so a "
+            "re-evaluation doesn't overwrite the series of the same condition (e.g. the training's "
+            "own nominal `policy_eval_final_last`). Only the names change."
+        ),
+    )
+
     if extra_argparser is not None:
         extra_argparser(p)
 
@@ -349,4 +386,8 @@ def parse_arguments(
         evaluate_checkpoints=args.evaluate_checkpoints,
         eval_episodes=args.eval_episodes,
         eval_dr_seed=args.eval_dr_seed,
+        eval_camera_blackout=args.eval_camera_blackout,
+        eval_blackout_fill=args.eval_blackout_fill,
+        eval_tag=args.eval_tag,
+        eval_tee_color=args.eval_tee_color,
     )

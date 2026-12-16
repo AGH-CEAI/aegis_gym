@@ -35,6 +35,7 @@ def _stepping_env(success: list[bool], off_table: list[bool]) -> PushTEnv:
     env.success_thresh = 0.9
     env.terminate_on_success = True
     env.reward_functions, env.reward_scales, env.episode_sums = {}, {}, {}
+    env.track_tee_contact = False
     env.extras = {"observations": {}}
     env.manipulator = SimpleNamespace(ctrl_apply_vel_action=lambda *a, **kw: None)
     env._planar_action_to_tcp_twist = lambda actions: actions
@@ -126,6 +127,7 @@ def test_push_t_reset_reports_the_ended_episodes_metrics():
     env.manipulator = MagicMock()
     env.object = MagicMock()
     env.tcp_start_pose = th.zeros(NUM_ENVS, 7)
+    env._sample_tcp_start_poses = lambda tee_pose, seeded: th.zeros(len(tee_pose), 7)
     env.goal_rand_enabled = False
     env._is_domain_randomized = lambda: False
     env._get_random_tee_pose = lambda num_reset, seeds: th.zeros(num_reset, 7)
@@ -133,6 +135,7 @@ def test_push_t_reset_reports_the_ended_episodes_metrics():
     env._tcp_to_tee_footprint_distance = lambda: th.zeros(NUM_ENVS)
     env.last_pose_dist, env.last_tcp_dist = th.zeros(NUM_ENVS), th.zeros(NUM_ENVS)
     env.episode_sums, env.extras = {}, {}
+    env.track_tee_contact = False
     # the last step of the ended episodes (envs 0 and 1)
     env.success_buf = th.tensor([True, False, False])
     env.tee_off_table_buf = th.tensor([False, True, False])
@@ -269,3 +272,211 @@ def test_push_t_contact_force_is_the_world_xy_force_scaled():
 
     assert state.shape == (NUM_ENVS, 2)
     assert state[0].tolist() == pytest.approx([0.0, 0.02], abs=1e-6)
+
+
+def test_push_t_tee_contact_is_a_column_of_the_robot_touching_the_tee():
+    env = _state_obs_env()
+    env.object = object()
+    touching = th.tensor([True, False, True])
+    env.manipulator.get_contacts_with = lambda obj: (
+        touching if obj is env.object else None
+    )
+
+    state = env.get_state_obs(["tee_contact"])
+
+    assert state.tolist() == [[1.0], [0.0], [1.0]]
+
+
+def _tcp_start_env(prob: float) -> PushTEnv:
+    env = object.__new__(PushTEnv)
+    env._scene = _Scene()
+    env.device = th.device("cpu")
+    env.tcp_start_xy, env.tcp_height, env.tcp_quat = (
+        [0.2, 0.0],
+        0.05,
+        [0.0, 1.0, 0.0, 0.0],
+    )
+    env.tcp_start_rand_prob = prob
+    env.tcp_start_rand_x, env.tcp_start_rand_y = [0.38, 0.56], [-0.1, 0.1]
+    env.tcp_start_rand_min_tee_dist = 0.04
+    return env
+
+
+def _tees(num: int, x: float, y: float) -> th.Tensor:
+    tee = th.zeros(num, 7)
+    tee[:, 0], tee[:, 1], tee[:, 3] = x, y, 1.0  # yaw 0 (wxyz)
+    return tee
+
+
+def test_the_tcp_start_is_randomized_away_from_the_tee_in_training_only():
+    num = 2000
+    env = _tcp_start_env(prob=0.5)
+    far = env._sample_tcp_start_poses(_tees(num, 0.8, 0.3), seeded=False)
+    moved = (far[:, :2] != th.tensor([0.2, 0.0])).any(dim=-1)
+    assert 0.45 < moved.float().mean() < 0.55
+    assert far[moved, 0].min() >= 0.38 and far[moved, 0].max() <= 0.56
+    assert far[moved, 1].abs().max() <= 0.1
+    assert (far[:, 2:] == th.tensor([0.05, 0.0, 1.0, 0.0, 0.0])).all()
+
+    # a tee in the middle of the range: the starts on its footprint fall back to the default
+    near = env._sample_tcp_start_poses(_tees(num, 0.47, 0.0), seeded=False)
+    moved = (near[:, :2] != th.tensor([0.2, 0.0])).any(dim=-1)
+    dist = env._xy_to_tee_footprint_distance(near[:, :2], _tees(num, 0.47, 0.0))
+    assert moved.any() and (dist[moved] >= 0.04).all()
+
+    seeded = env._sample_tcp_start_poses(_tees(num, 0.8, 0.3), seeded=True)
+    assert (seeded[:, :2] == th.tensor([0.2, 0.0])).all()
+    off = _tcp_start_env(prob=0.0)._sample_tcp_start_poses(
+        _tees(4, 0.8, 0.3), seeded=False
+    )
+    assert (off[:, :2] == th.tensor([0.2, 0.0])).all()
+
+
+def test_the_action_rate_reward_is_the_action_change_from_the_second_step_on():
+    env = _stepping_env(success=[False] * NUM_ENVS, off_table=[False] * NUM_ENVS)
+    env.reward_functions = {"action_rate": env._reward_action_rate}
+    env.reward_scales = {"action_rate": -1.0}
+    env.episode_sums = {"action_rate": th.zeros(NUM_ENVS)}
+    env.last_actions = th.zeros(NUM_ENVS, 2)
+    first = th.tensor([[1.0, 0.0], [0.5, 0.5], [-1.0, 1.0]])
+    # clipped to the env's [-1, 1] before the change is taken
+    second = th.tensor([[-1.0, 0.0], [0.5, 0.5], [-2.0, 0.0]])
+
+    _, reward, *_ = env._step(first)
+    # the episode's first step: no previous action, though the actions are large
+    assert reward.tolist() == [0.0, 0.0, 0.0]
+
+    _, reward, *_ = env._step(second)
+    assert reward.tolist() == pytest.approx([-4.0, 0.0, -1.0])
+    assert env.last_actions.tolist() == [[-1.0, 0.0], [0.5, 0.5], [-1.0, 0.0]]
+
+
+def test_the_action_rate_reward_is_off_by_default():
+    assert (
+        PushTEnv.get_default_env_specific_dict()["reward_scales"]["action_rate"] == 0.0
+    )
+
+
+def _contact_env(contacts: list[list[bool]], productive: bool = False) -> PushTEnv:
+    """The stepping env with the contact rewards on, the robot touching the tee as given per step."""
+    env = _stepping_env(success=[False] * NUM_ENVS, off_table=[False] * NUM_ENVS)
+    env.track_tee_contact, env.tee_contact_productive = True, productive
+    env.object = object()
+    steps = iter(contacts)
+    env.manipulator.get_contacts_with = lambda obj: th.tensor(next(steps))
+    env.tee_contact = th.zeros(NUM_ENVS, dtype=th.bool)
+    env.last_tee_contact = th.zeros(NUM_ENVS, dtype=th.bool)
+    env.tee_contact_steps, env.tee_contact_breaks = (
+        th.zeros(NUM_ENVS),
+        th.zeros(NUM_ENVS),
+    )
+    return env
+
+
+def _with_rewards(env: PushTEnv, scales: dict[str, float]) -> PushTEnv:
+    env.reward_scales = scales
+    env.reward_functions = {name: getattr(env, "_reward_" + name) for name in scales}
+    env.episode_sums = {name: th.zeros(NUM_ENVS) for name in scales}
+    return env
+
+
+def test_the_tee_contact_reward_is_paid_per_step_of_contact():
+    env = _with_rewards(
+        _contact_env([[True, False, True], [True, True, False]]), {"tee_contact": 2.0}
+    )
+
+    rewards = [env._step(th.zeros(NUM_ENVS, 2))[1].tolist() for _ in range(2)]
+
+    assert rewards == [[2.0, 0.0, 2.0], [2.0, 2.0, 0.0]]
+    assert env.tee_contact_steps.tolist() == [2.0, 1.0, 1.0]
+
+
+def test_the_tee_contact_reward_isnt_paid_with_the_tee_at_the_goal():
+    env = _with_rewards(_contact_env([[True, True, True]]), {"tee_contact": 1.0})
+    env.terminate_on_success = False
+    env._tee_projection_to_goal_intersection = lambda: th.tensor([1.0, 0.0, 0.0])
+
+    _, reward, *_ = env._step(th.zeros(NUM_ENVS, 2))
+
+    assert reward.tolist() == [0.0, 1.0, 1.0]
+
+
+def test_the_productive_tee_contact_is_paid_only_while_the_tee_gets_closer_to_the_goal():
+    env = _with_rewards(
+        _contact_env([[True, True, False]], productive=True), {"tee_contact": 1.0}
+    )
+    env.last_pose_dist = th.tensor([0.10, 0.10, 0.10])
+    env._tee_to_goal_pose_distance = lambda: th.tensor([0.09, 0.11, 0.09])
+
+    _, reward, *_ = env._step(th.zeros(NUM_ENVS, 2))
+
+    # env 1 pushes the tee away, env 2 gets closer without the contact
+    assert reward.tolist() == [1.0, 0.0, 0.0]
+
+
+def test_the_tee_contact_break_is_the_contact_lost_from_the_second_step_on():
+    # step 1: env 0 touches; step 2: env 0 loses it, env 1 touches; step 3: env 1 loses it
+    contacts = [[True, False, False], [False, True, False], [False, False, False]]
+    env = _with_rewards(_contact_env(contacts), {"tee_contact_break": -1.0})
+
+    rewards = [env._step(th.zeros(NUM_ENVS, 2))[1].tolist() for _ in range(3)]
+
+    assert rewards == [[0.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]
+    assert env.tee_contact_breaks.tolist() == [1.0, 1.0, 0.0]
+
+
+def test_the_contact_rewards_are_off_by_default():
+    defaults = PushTEnv.get_default_env_specific_dict()
+    assert defaults["reward_scales"]["tee_contact"] == 0.0
+    assert defaults["reward_scales"]["tee_contact_break"] == 0.0
+    assert defaults["tee_contact_productive"] is False
+    assert defaults["log_tee_contact"] is False
+
+
+def test_the_contact_rewards_are_zero_without_the_sim_contacts():
+    # e.g. a student on the real robot under its teacher's config: the manipulator has no contact query
+    env = _with_rewards(
+        _contact_env([]), {"tee_contact": 1.0, "tee_contact_break": -1.0}
+    )
+    del env.manipulator.get_contacts_with
+
+    _, reward, *_ = env._step(th.zeros(NUM_ENVS, 2))
+
+    assert reward.tolist() == [0.0, 0.0, 0.0]
+
+
+def _l2_env(
+    tcp_dist: list[float], near: float = 0.05, far: float | None = 0.10
+) -> PushTEnv:
+    env = _with_rewards(
+        _stepping_env(success=[False] * NUM_ENVS, off_table=[False] * NUM_ENVS),
+        {"action_l2": -1.0},
+    )
+    env.action_l2_near_m, env.action_l2_far_m = near, far
+    env._tcp_to_tee_footprint_distance = lambda: th.tensor(tcp_dist)
+    return env
+
+
+def test_the_action_l2_cost_is_full_near_the_tee_and_off_far_from_it():
+    # env 0: at the tee, env 1: halfway between near and far, env 2: beyond far
+    env = _l2_env([0.0, 0.075, 0.3])
+    # clipped to [-1, 1] first: ||a||^2 = 2 for all three
+    actions = th.tensor([[1.0, 1.0], [-1.0, 1.0], [3.0, -1.0]])
+
+    _, reward, *_ = env._step(actions)
+
+    assert reward.tolist() == pytest.approx([-2.0, -1.0, 0.0])
+
+
+def test_the_action_l2_cost_without_far_is_global():
+    env = _l2_env([0.0, 0.075, 0.3], far=None)
+
+    _, reward, *_ = env._step(th.tensor([[0.5, 0.0], [0.0, 1.0], [1.0, 0.0]]))
+
+    assert reward.tolist() == pytest.approx([-0.25, -1.0, -1.0])
+
+
+def test_the_action_l2_cost_is_off_by_default():
+    defaults = PushTEnv.get_default_env_specific_dict()
+    assert defaults["reward_scales"]["action_l2"] == 0.0
+    assert (defaults["action_l2_near_m"], defaults["action_l2_far_m"]) == (0.05, 0.10)

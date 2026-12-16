@@ -11,6 +11,8 @@ from .bc import (
 from .debug import DebugCfg
 from .domain_randomization import (
     AdmittanceDRCfg,
+    ArmDistractorCfg,
+    CameraDropoutCfg,
     CameraFovValueCfg,
     CameraPoseCfg,
     CamerasExtrinsicsCfg,
@@ -21,7 +23,9 @@ from .domain_randomization import (
     ImageAugCfg,
     MaxSpeedCfg,
     ObjectPhysicsDRCfg,
+    ObjectColorCfg,
     PDGainCfg,
+    TargetOcclusionCfg,
 )
 from .enum_types import (
     CAMERAS_LINKS,
@@ -56,9 +60,11 @@ __all__ = [
     "AdmittanceDRCfg",
     "Algorithm",
     "AlgorithmCfg",
+    "ArmDistractorCfg",
     "BCCfg",
     "BaseCfg",
     "CNNLayerCfg",
+    "CameraDropoutCfg",
     "CameraFovValueCfg",
     "CameraLink",
     "CameraModality",
@@ -85,11 +91,13 @@ __all__ = [
     "Modality",
     "MultimodalCfg",
     "ObjectPhysicsDRCfg",
+    "ObjectColorCfg",
     "PDGainCfg",
     "PolicyBCCfg",
     "PolicyCfg",
     "RLCfg",
     "RobotCfg",
+    "TargetOcclusionCfg",
     "ToggleCfg",
     "VisionEncoderCfg",
 ]

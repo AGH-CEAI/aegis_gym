@@ -17,6 +17,11 @@ class CNNLayerCfg(BaseCfg):
 @dataclass(slots=True)
 class VisionEncoderCfg(BaseCfg):
     conv_layers: list[CNNLayerCfg]
+    # the normalization after each convolution: "batch" (BatchNorm2d, running statistics of the training
+    # images) or "group" (GroupNorm with `norm_groups` groups, per image: no statistics carried to the
+    # deployment, 1 group = Bartyzel RA-L 2024's image encoder)
+    norm: Literal["batch", "group"] = "batch"
+    norm_groups: int = 1
 
 
 @dataclass(slots=True)
@@ -52,6 +57,38 @@ class MemoryCfg(BaseCfg):
 
 
 @dataclass(slots=True)
+class DynamicsCfg(BaseCfg):
+    # the latent world model of MVDeepMDP (Bartyzel, RA-L 2024) on the multimodal experts: per expert and
+    # for the joint latent a Gaussian transition p(z_t+1 | z_t, a_t) (the executed action) and a reward
+    # decoder, trained on the memory's chunks; needs poe / gpoe, a memory and enc_mem_dec's `dynamics`
+    enabled: bool = False
+    kl_weight: float = 1.0  # beta of the dynamics KL (J_DYN)
+    reward_weight: float = (
+        1.0  # of the reward decoders' NLL (J_REW); 0: no reward decoders
+    )
+    hidden_dims: list[int] = field(default_factory=lambda: [512, 512])
+    # the encoders trained only by the world model (the paper's stopped policy gradient): the action
+    # head and the latent pose decoder get the features detached
+    detach_policy: bool = False
+    # the joint transition's prediction of this step, p(z_t | z_t-1, a_t-1), as one more gPoE expert
+    # ("dynamics"; a recurrent belief, a memory as an expert); missing at an episode start
+    prior_expert: bool = False
+    # in training, the prior expert left out per chunk with this probability (the gate must also work
+    # without the memory; against the posterior collapsing onto the prior)
+    prior_dropout: float = 0.5
+    # each dynamics KL balanced as in DreamerV3: this share of its gradient trains the transition
+    # towards the (stopped) posterior, the rest the posterior towards the (stopped) transition;
+    # None: the paper's plain KL (against the representation collapse: e.g. 0.8)
+    kl_balance: float | None = None
+    # each dynamics KL clipped from below at this many nats (no gradient below it); 0: none
+    free_nats: float = 0.0
+    # what the prior expert predicts from: "sample" (the last step's joint latent, the joint transition of
+    # the world model) or "moments" (the last step's joint mean and log variance, its own transition
+    # trained with the KL to the next observation posterior - a filter carrying its uncertainty)
+    prior_input: str = "sample"
+
+
+@dataclass(slots=True)
 class MultimodalCfg(BaseCfg):
     # the enc_mem_dec multimodal fusion in place of the vision encoder + fusion + the concatenated
     # `state_obs`: each camera and each `state_obs` entry gets its own encoder, then "concat" (their
@@ -69,6 +106,17 @@ class MultimodalCfg(BaseCfg):
     sample: bool = True
     # poe, gpoe: the weight of the experts' KL to N(0, I) in the BC loss
     kl_weight: float = 0.0
+    # in the training step: each modality left out (its expert out of the product, its features zeroed)
+    # with this probability, per sample (per chunk with a memory); at least one stays; needs the
+    # enc_mem_dec presence mask
+    modality_dropout: float = 0.0
+    # the fusion's names that may drop (camera_<i>, the state_obs entries); empty: all
+    modality_dropout_names: list[str] = field(default_factory=list)
+    # per-modality probabilities in place of `modality_dropout` for the listed names (same order as the
+    # probabilities), e.g. a state input the student should not lean on dropped more often
+    modality_dropout_override_names: list[str] = field(default_factory=list)
+    modality_dropout_override_probs: list[float] = field(default_factory=list)
+    dynamics: DynamicsCfg = field(default_factory=DynamicsCfg)
 
 
 @dataclass(slots=True)
@@ -95,6 +143,24 @@ class PolicyBCCfg(BaseCfg):
     latent_pose_hidden_dims: list[int] = field(default_factory=lambda: [128])
     # the decoder's frame: "world" (absolute) or "goal" (the tee relative to the episode's goal)
     latent_pose_frame: str = "world"
+    # the decoder as a Gaussian: a mean and a log variance per output, trained with the Gaussian NLL (its
+    # confidence in the tee pose) instead of the MSE; the mean is the decoded pose
+    latent_pose_variational: bool = False
+    # per-expert tee pose decoders (multimodal): a small MLP per listed modality expert decodes the tee pose from
+    # that expert's mean alone, its MSE weighted by this (0: none) - forces e.g. the tool cameras to encode the tee
+    expert_pose_loss_weight: float = 0.0
+    expert_pose_modalities: list[str] = field(
+        default_factory=lambda: ["camera_0", "camera_1", "camera_2"]
+    )
+    expert_pose_hidden_dims: list[int] = field(default_factory=lambda: [64])
+    # a binary head predicting the robot's contact with the tee (the env's privileged `tee_contact`)
+    # from the action head's input, its BCE loss weighted by this (0: no head)
+    contact_loss_weight: float = 0.0
+    contact_hidden_dims: list[int] = field(default_factory=lambda: [128])
+    # the student's own action change between consecutive steps, E||a_t - a_t-1||^2 within the memory chunks
+    # (episode starts excluded), weighted into the BC loss (0: logged only) - against chattering actions;
+    # needs a memory (identity included) for the steps in time order
+    action_rate_loss_weight: float = 0.0
     multimodal: MultimodalCfg = field(default_factory=MultimodalCfg)
 
 
@@ -121,3 +187,8 @@ class BCCfg(BaseCfg):
     clip_teacher_actions: bool = False
     # "uint8" stores the [0, 1] images in 1/255 steps, a quarter of the float32 memory
     image_buffer_dtype: str = "float32"
+    # Learning-rate schedule across training iterations: "constant" or "cosine" (decaying to `min_learning_rate`)
+    lr_schedule: Literal["constant", "cosine"] = "constant"
+    min_learning_rate: float = 0.0
+    # Exponential moving average decay for student weights (0.0 = disabled; e.g. 0.999)
+    ema_decay: float = 0.0

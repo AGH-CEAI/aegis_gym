@@ -24,6 +24,7 @@ class RandomizationType(StrEnum):
     OBJECT_PHYSICS = auto()
     CAMERAS_EXTRINSICS = auto()
     SCENE_LIGHTING = auto()
+    OBJECT_COLOR = auto()
 
 
 class BaseScene(ABC):

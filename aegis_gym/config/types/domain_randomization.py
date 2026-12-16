@@ -6,8 +6,76 @@ from .base_cfg import BaseCfg, ToggleCfg
 @dataclass(slots=True, frozen=True)
 class CutoutCfg(BaseCfg):
     prob: float = 0.3
-    min_size: int = 4
-    max_size: int = 12
+    min_size: int = 4  # [px], per box side
+    max_size: int = 12  # [px], up to the image side
+    # boxes per image: 1..count, drawn with the other cut-out parameters
+    count: int = 1
+    fill: str = "black"  # black, color (a random solid colour per box), noise (uniform, new per frame)
+    # each camera gets its own boxes (else the same boxes on all the cameras)
+    per_camera: bool = False
+    # when new boxes are drawn: "episode" (held for the episode) or "step" (new boxes every env step)
+    resample: str = "episode"
+
+
+@dataclass(slots=True, frozen=True)
+class CameraDropoutCfg(BaseCfg):
+    # per camera and episode; the policy is not told (a useless image to recognise, not a missing input)
+    prob: float = 0.0
+    # the dropped steps: from a start in [0, max_start_steps] for min_steps..max_steps; max_steps 0: the episode
+    max_start_steps: int = 0
+    min_steps: int = 0
+    max_steps: int = 0
+    # black, color (a random solid colour per camera), noise (uniform, new per frame), freeze (the last image
+    # before the drop, as a stalled stream)
+    fill: str = "black"
+    # the cameras that may drop (`CameraName` values, e.g. "cam_scene"); empty: all
+    cameras: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True, frozen=True)
+class TargetOcclusionCfg(BaseCfg):
+    """
+    A box over the goal (the target) in the images: centred on the goal's projection (+ a random offset),
+    drawn per episode, active from a start in [0, max_start_steps] for min_steps..max_steps (max_steps 0: to
+    the end of the episode). The sim only (the goal's privileged position); envs without a goal ignore it.
+    """
+
+    prob: float = 0.0  # per episode
+    cameras: list[str] = field(default_factory=lambda: ["cam_scene"])
+    size: list[int] = field(default_factory=lambda: [12, 24])  # [px], the box side
+    offset: int = 4  # [px], +- per axis from the goal's projection
+    max_start_steps: int = 0
+    min_steps: int = 0
+    max_steps: int = 0
+    fill: str = "color"  # black, color (a random solid colour per episode), noise (uniform, new per frame)
+
+
+@dataclass(slots=True, frozen=True)
+class ArmDistractorCfg(BaseCfg):
+    """
+    Dark shapes attached to the robot in the images (the cable / energy chain wrapped around the tool,
+    without its physics): a segment from a robot link (+ a random offset) in a random, mostly
+    horizontal direction, drawn `width` px wide; drawn per episode, then moving with the link. Local by
+    default: the tool's links and the camera mounts. The sim only (privileged poses).
+    """
+
+    prob: float = 0.0  # per episode
+    count: int = 1  # distractors: 1..count
+    cameras: list[str] = field(default_factory=lambda: ["cam_scene"])
+    links: list[str] = field(
+        default_factory=lambda: [
+            "wrist_3_link",
+            "tool_mount_link",
+            "adapter_from_sensor",
+            "robotiq_hande_coupler",
+            "cam_tool_left",
+            "cam_tool_right",
+        ]
+    )
+    length: list[float] = field(default_factory=lambda: [0.04, 0.15])  # [m]
+    offset: float = 0.03  # [m], +- per axis from the link origin
+    width: list[int] = field(default_factory=lambda: [6, 14])  # [px]
+    value: list[float] = field(default_factory=lambda: [0.0, 0.2])  # the grey level
 
 
 @dataclass(slots=True, frozen=True)
@@ -22,6 +90,9 @@ class ImageAugCfg(ToggleCfg):
     blur_kernel_size: int = 3
     blur_sigma: float = 0.8
     cutout: CutoutCfg = field(default_factory=CutoutCfg)
+    camera_dropout: CameraDropoutCfg = field(default_factory=CameraDropoutCfg)
+    arm_distractors: ArmDistractorCfg = field(default_factory=ArmDistractorCfg)
+    target_occlusion: TargetOcclusionCfg = field(default_factory=TargetOcclusionCfg)
 
 
 @dataclass(slots=True, frozen=True)
@@ -82,6 +153,16 @@ class FtSensorBiasCfg(ToggleCfg):
 
     force_range: list[float] = field(default_factory=lambda: [0.04, 0.02, 0.03])
     torque_range: list[float] = field(default_factory=lambda: [0.006, 0.003, 0.001])
+
+
+@dataclass(slots=True, frozen=True)
+class ObjectColorCfg(ToggleCfg):
+    """The manipulated object's colour per episode, by recolouring its pixels (the sim render
+    keeps one colour for all the envs): from `palette` (RGB in [0, 1]) with `palette_prob`, else
+    uniform. Needs the object rendered in a neutral grey (push_t: `tee_render_color`)."""
+
+    palette: list[list[float]] = field(default_factory=list)
+    palette_prob: float = 1.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -161,3 +242,4 @@ class DomainRandomizationCfg(ToggleCfg):
     ft_sensor_dynamics: FtSensorDynamicsCfg = field(default_factory=FtSensorDynamicsCfg)
     admittance: AdmittanceDRCfg = field(default_factory=AdmittanceDRCfg)
     object_physics: ObjectPhysicsDRCfg = field(default_factory=ObjectPhysicsDRCfg)
+    object_color: ObjectColorCfg = field(default_factory=ObjectColorCfg)

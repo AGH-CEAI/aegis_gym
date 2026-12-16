@@ -55,13 +55,22 @@ class PolicyEvaluator:
         out_dir: Path,
         domain_randomization_seed: int | None = None,
         report_task: Task | None = None,
+        condition: str = "",
+        tag: str = "",
     ):
+        """
+        `condition`: an image condition set up by the caller in the `env`'s wrappers (e.g. a camera
+        blacked out by the `VisionAugEnvWrapper`), appended to the titles (`_<condition>`).
+        `tag`: appended to the titles after it (`_<tag>`); only the names change.
+        """
         self._env = env
         self._base = innermost_env(env)
         self._seeds = list(seeds)
         self._out_dir = Path(out_dir)
         self._dr_seed = domain_randomization_seed
         self._report_task = report_task
+        self._condition = condition
+        self._tag = tag
         self._logger = get_logger("PolicyEval")
         if not self._seeds:
             raise ValueError("The policy evaluation needs at least one seed.")
@@ -77,7 +86,14 @@ class PolicyEvaluator:
     @property
     def title_suffix(self) -> str:
         """`_dr<seed>` with the domain randomization, so its results aren't mixed with nominal."""
-        return f"_dr{self._dr_seed}" if self.randomizes_domain else ""
+        dr = f"_dr{self._dr_seed}" if self.randomizes_domain else ""
+        condition = f"_{self._condition}" if self._condition else ""
+        return dr + condition + (f"_{self._tag}" if self._tag else "")
+
+    @property
+    def augments_images(self) -> bool:
+        """The policy reads the images through the `env`'s wrappers (else the innermost env's)."""
+        return self.randomizes_domain or bool(self._condition)
 
     @property
     def num_episodes(self) -> int:
@@ -109,6 +125,7 @@ class PolicyEvaluator:
                 rows = self._run_episodes(policy=policy, desc=titles[0])
             self._env.reset()
         metrics = self._summarize(rows)
+        metrics |= self._fusion_means
         metrics["duration_s"] = time.time() - start
         for title in titles:
             self._report(
@@ -122,7 +139,7 @@ class PolicyEvaluator:
 
     @contextmanager
     def _forked_rng(self) -> Iterator[None]:
-        if not self.randomizes_domain:
+        if not self.augments_images:
             yield
             return
         device = self._base.device
@@ -139,23 +156,28 @@ class PolicyEvaluator:
                 np.random.set_state(np_state)
 
     def _reseed(self, *keys: int) -> None:
-        """Reseeds the torch and numpy RNGs from the domain randomization seed and the `keys`."""
-        if not self.randomizes_domain:
+        """Reseeds the torch and numpy RNGs from the domain/augmentation seed and the `keys`."""
+        if not self.augments_images:
             return
-        seed = self._dr_seed
+        seed = self._dr_seed if self._dr_seed is not None else 0
         for key in keys:
             seed = (seed * 1_000_003 + key + 1) % (1 << 62)
         th.manual_seed(seed)
         np.random.seed(seed % (1 << 32))
 
     def _randomize_wave_domain(self, wave: int) -> None:
-        if not self.randomizes_domain:
+        if not self.augments_images:
             return
         self._reseed(wave)
-        # through the wrappers: e.g. the `VisionAugEnvWrapper` redraws its augmentation too
-        self._env.apply_domain_randomization(
-            th.arange(self._base.num_envs, device=self._base.device)
-        )
+        if self.randomizes_domain:
+            # through the wrappers: e.g. the `VisionAugEnvWrapper` redraws its augmentation too
+            self._env.apply_domain_randomization(
+                th.arange(self._base.num_envs, device=self._base.device)
+            )
+        elif hasattr(self._env, "resample_augmentation"):
+            # image-only condition (e.g. `--eval-camera-blackout`) in the nominal domain: redraw
+            # wrapper augmentation per wave deterministically without randomizing scene physics
+            self._env.resample_augmentation()
 
     def _run_episodes(self, policy: InferencePolicy, desc: str) -> list[EpisodeRow]:
         base = self._base
@@ -163,6 +185,9 @@ class PolicyEvaluator:
         max_steps = int(base.max_episode_length) + 1
         policy_dt = base.get_policy_dt()
         rows: list[EpisodeRow] = []
+        fusion_sums: dict[str, float] = {}
+        fusion_steps = 0
+        fusion_stats = getattr(policy, "fusion_stats", None)
 
         base.reset()
         progress = tqdm(total=len(self._seeds), desc=desc, unit="episode")
@@ -184,6 +209,11 @@ class PolicyEvaluator:
                 for step in range(max_steps):
                     self._reseed(wave, 2 * step + 1)
                     actions = policy(obs)
+                    if fusion_stats is not None:
+                        # the mean over the wave's envs of this step (also the ended ones)
+                        for key, value in fusion_stats().items():
+                            fusion_sums[key] = fusion_sums.get(key, 0.0) + value
+                        fusion_steps += 1
                     latent_pose = (
                         policy.latent_pose
                         if isinstance(policy, LatentPosePolicy)
@@ -203,7 +233,8 @@ class PolicyEvaluator:
                         )
                         pose_errors += th.stack(errors, dim=-1) * active.unsqueeze(-1)
                     self._reseed(wave, 2 * step + 2)
-                    obs, rewards, dones, extras = base.step(actions)
+                    step_env = self._env if self.augments_images else base
+                    obs, rewards, dones, extras = step_env.step(actions)
 
                     returns += rewards[:num] * active
                     lengths += active.long()
@@ -242,6 +273,10 @@ class PolicyEvaluator:
                         }
                     )
                     progress.update()
+        # the gPoE gate weights / joint shares per modality, mean over the steps
+        self._fusion_means = {
+            f"gate_{k}": v / fusion_steps for k, v in fusion_sums.items()
+        }
         return sorted(rows, key=lambda row: row["seed"])
 
     @staticmethod

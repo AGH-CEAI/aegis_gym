@@ -67,6 +67,13 @@ class PushTEnv(BaseEnv):
         self._setup_scene(cfg=cfg)
         self._scene.build()
         self.manipulator: BaseManipulator = self._scene.get_manipulator()
+        # the sim only: the real tee is what it is
+        if self.tee_color is not None and hasattr(self._scene, "enable_object_masks"):
+            self._scene.enable_object_masks(
+                self.object._obj.idx,
+                nominal_color=self.tee_color,
+                render_color=self.tee_render_color,
+            )
 
         self._build_tee_canonical_mask(mesh_path=str(self._TEE_STL_PATH))
         self._build_tee_footprint_moments()
@@ -114,9 +121,19 @@ class PushTEnv(BaseEnv):
         self.max_linear_speed = self._cfg_env.action_max_linear_speed
         self.max_angular_speed = self._cfg_env.action_max_angular_speed
 
-        env_dict = self._cfg_env.env_specific_dict
+        # the defaults under the given entries: a config stored before a key existed still works
+        env_dict = self.get_default_env_specific_dict() | dict(
+            self._cfg_env.env_specific_dict
+        )
 
         self.reward_scales = env_dict["reward_scales"]
+        self.tee_contact_productive = env_dict["tee_contact_productive"]
+        self.action_l2_near_m = env_dict["action_l2_near_m"]
+        self.action_l2_far_m = env_dict["action_l2_far_m"]
+        self.track_tee_contact = env_dict["log_tee_contact"] or any(
+            self.reward_scales.get(name, 0.0) != 0.0
+            for name in ("tee_contact", "tee_contact_break")
+        )
 
         self.success_thresh = env_dict["success_intersection_thresh"]
         self.pose_dist_scale = env_dict["pose_dist_scale"]
@@ -139,6 +156,11 @@ class PushTEnv(BaseEnv):
             self.table_top_z + env_dict["tcp_height_ratio"] * self._TEE_DIMS[2]
         )
         self.tcp_start_xy = list(env_dict["tcp_start_xy"])
+        tcp_start_rand = env_dict["tcp_start_randomization"]
+        self.tcp_start_rand_prob = tcp_start_rand["prob"]
+        self.tcp_start_rand_x = list(tcp_start_rand["x_range"])
+        self.tcp_start_rand_y = list(tcp_start_rand["y_range"])
+        self.tcp_start_rand_min_tee_dist = tcp_start_rand["min_tee_dist"]
         self.tcp_quat = list(env_dict["tcp_quat"])
         self.tcp_hold_z_gain = env_dict["tcp_hold_z_gain"]
         self.tcp_hold_rot_gain = env_dict["tcp_hold_rot_gain"]
@@ -155,6 +177,9 @@ class PushTEnv(BaseEnv):
         )
         self.observe_force = env_dict["observe_force"]
         self.force_obs_scale = env_dict["force_obs_scale"]
+        self.tee_render_color = tuple(env_dict["tee_render_color"])
+        tee_color = env_dict["tee_color"]
+        self.tee_color = tuple(tee_color) if tee_color is not None else None
 
     @classmethod
     def get_default_env_specific_dict(cls) -> dict:
@@ -168,7 +193,27 @@ class PushTEnv(BaseEnv):
                 "tcp_approach": 1.0,
                 # one-off bonus when the tee reaches the goal
                 "success_bonus": 10.0,
+                # ||a_t - a_t-1||^2 of the policy's (clipped) actions, an episode's first step excluded; a
+                # negative scale penalizes chattering, bang-bang actions (CAPS-like temporal smoothness)
+                "action_rate": 0.0,
+                # the robot touching the tee (`tee_contact`, any physics substep of the policy step), while the
+                # tee isn't at the goal: a positive scale rewards keeping the contact while pushing
+                "tee_contact": 0.0,
+                # the contact of the last step lost in this one (an episode's first step excluded): a negative
+                # scale penalizes the touch-and-retreat "kiting"
+                "tee_contact_break": 0.0,
+                # ||a_t||^2 of the policy's (clipped) actions near the tee (see `action_l2_near_m`): a negative scale
+                # is an L2 control cost, the time-optimal bang-bang pushing becomes a continuous feedback law there
+                "action_l2": 0.0,
             },
+            # the `action_l2` weight over the TCP distance to the tee footprint [m]: 1 up to `near`, linearly 0 at `far`;
+            # `far` None: the whole workspace (a global control cost)
+            "action_l2_near_m": 0.05,
+            "action_l2_far_m": 0.10,
+            # `tee_contact` paid only in the steps that bring the tee closer to the goal
+            "tee_contact_productive": False,
+            # the episodes' contact share and breaks in the episode metrics, also without the contact rewards
+            "log_tee_contact": False,
             "success_intersection_thresh": 0.90,
             "terminate_on_success": True,
             # [m] scale of the distances in the progress rewards
@@ -202,6 +247,16 @@ class PushTEnv(BaseEnv):
             # TCP height above the table as a fraction of the tee height
             "tcp_height_ratio": 0.5,
             "tcp_start_xy": [0.2, 0.0],
+            # training only (not with the evaluation seeds): with this probability an episode starts
+            # with the TCP at a uniform x / y in the ranges (default: around the goal) instead of
+            # `tcp_start_xy`, at least `min_tee_dist` from the tee footprint (else the default start)
+            # - breaks "the tool near the goal <=> the tee at the goal" of the teacher's data
+            "tcp_start_randomization": {
+                "prob": 0.0,
+                "x_range": [0.38, 0.56],
+                "y_range": [-0.1, 0.1],
+                "min_tee_dist": 0.04,
+            },
             # downward facing TCP (w, x, y, z), kept fixed during the episode
             "tcp_quat": [0.0, 1.0, 0.0, 0.0],
             # P gains [1/s] of holding the TCP height and orientation
@@ -220,6 +275,12 @@ class PushTEnv(BaseEnv):
             "observe_force": False,
             # [m/N] the observed force is scaled to the static spring deflection, 1 / K of A1
             "force_obs_scale": 0.002,
+            # the tee's colour in the sim render; neutral grey for the tee recolouring (the image
+            # augmentation's `tee_color`), which keeps the rendered shading
+            "tee_render_color": [0.02, 0.02, 0.02],
+            # the tee's nominal colour by recolouring (null: the render colour, no recolouring);
+            # the domain randomization `object_color` draws others per episode
+            "tee_color": None,
         }
 
     def _observe_tcp_pose(self) -> th.Tensor:
@@ -235,6 +296,7 @@ class PushTEnv(BaseEnv):
             "contact_force": self._observe_contact_force,
             "tee_pose": self._observe_planar_tee_pose,
             "goal_pose": self._observe_planar_goal_pose,
+            "tee_contact": self._observe_tee_contact,
         }
 
     def _observe_reference_offset(self) -> th.Tensor:
@@ -254,6 +316,10 @@ class PushTEnv(BaseEnv):
         """[N, 4] the goal in the world frame, (x, y, sin yaw, cos yaw)."""
         return planar_pose(self.goal_pose[:, :2], self.goal_yaw)
 
+    def _observe_tee_contact(self) -> th.Tensor:
+        """[N, 1] 1.0 while the robot touches the tee, else 0.0; privileged in sim (e.g. a label)."""
+        return self.manipulator.get_contacts_with(self.object).float().unsqueeze(-1)
+
     def _observe_contact_force(self) -> th.Tensor:
         """
         [N, 2] the tared F/T force in the world XY, scaled to the A1 spring deflection [m] by
@@ -262,6 +328,11 @@ class PushTEnv(BaseEnv):
         sensor_quat = self.get_modality_observation(Modality.TCP_POSE)[:, 3:]
         force = transform_by_quat(self.manipulator.get_ft_wrench()[:, :3], sensor_quat)
         return force[:, :2] * self.force_obs_scale
+
+    def get_tee_mask(self, camera: CameraName) -> th.Tensor | None:
+        """[N, H, W] bool, the tee's pixels in the last image of `camera` (with `tee_color`, the sim)."""
+        get_mask = getattr(self._scene, "get_object_mask", None)
+        return get_mask(camera) if get_mask is not None else None
 
     def _observe_camera_scene(self) -> th.Tensor:
         return self.manipulator.get_camera_image(camera=CameraName.CAMERA_SCENE)
@@ -293,7 +364,7 @@ class PushTEnv(BaseEnv):
             pose=self.goal_pose_tuple,
             collision=True,
             fixed=False,
-            color=(0.02, 0.02, 0.02),
+            color=self.tee_render_color,
             urdf_path=str(self._TEE_URDF_PATH),
             friction=self.tee_friction,
         )
@@ -449,6 +520,12 @@ class PushTEnv(BaseEnv):
         self.last_tcp_dist = th.zeros_like(self.pose_dist)
         self.success_buf = th.zeros(self.num_envs, dtype=th.bool, device=self.device)
         self.tee_off_table_buf = th.zeros_like(self.success_buf)
+        self.actions = th.zeros(self.num_envs, 2, device=self.device, dtype=th.float32)
+        self.last_actions = th.zeros_like(self.actions)
+        self.tee_contact = th.zeros_like(self.success_buf)
+        self.last_tee_contact = th.zeros_like(self.success_buf)
+        self.tee_contact_steps = th.zeros_like(self.pose_dist)
+        self.tee_contact_breaks = th.zeros_like(self.pose_dist)
 
         self.extras = {}
         self.extras["observations"] = {}
@@ -471,18 +548,22 @@ class PushTEnv(BaseEnv):
         """
         if len(envs_idx) == 0:
             return
+        episode_steps = self.episode_length_buf[envs_idx].clamp(min=1)
         self.episode_length_buf[envs_idx] = 0
+
+        randomize_domain = self._is_domain_randomized() and seeds is None
+        if self.goal_rand_enabled:
+            self._randomize_goal(envs_idx=envs_idx, seeds=seeds)
+        tee_pose = self._get_random_tee_pose(num_reset=len(envs_idx), seeds=seeds)
+        self.tcp_start_pose[envs_idx] = self._sample_tcp_start_poses(
+            tee_pose=tee_pose, seeded=seeds is not None
+        )
 
         self.manipulator.ctrl_gripper_close(envs_idx)
         self.manipulator.ctrl_go_to_home(envs_idx)
         self.manipulator.ctrl_reset_to_pose(
             pose=self.tcp_start_pose[envs_idx], open_gripper=False, envs_idx=envs_idx
         )
-
-        randomize_domain = self._is_domain_randomized() and seeds is None
-        if self.goal_rand_enabled:
-            self._randomize_goal(envs_idx=envs_idx, seeds=seeds)
-        tee_pose = self._get_random_tee_pose(num_reset=len(envs_idx), seeds=seeds)
         self.object.set_pose(pose=tee_pose, envs_idx=envs_idx)
         self.last_pose_dist[envs_idx] = self._tee_to_goal_pose_distance()[envs_idx]
         self.last_tcp_dist[envs_idx] = self._tcp_to_tee_footprint_distance()[envs_idx]
@@ -494,6 +575,17 @@ class PushTEnv(BaseEnv):
             "final_coverage": self.intersection_ratio[envs_idx],
             "final_pose_dist_cm": 100 * self.pose_dist[envs_idx],
         }
+        if self.track_tee_contact:
+            self.extras["episode"]["tee_contact_share"] = (
+                self.tee_contact_steps[envs_idx] / episode_steps
+            )
+            self.extras["episode"]["tee_contact_breaks"] = self.tee_contact_breaks[
+                envs_idx
+            ]
+            self.tee_contact_steps[envs_idx] = 0.0
+            self.tee_contact_breaks[envs_idx] = 0.0
+            self.tee_contact[envs_idx] = False
+            self.last_tee_contact[envs_idx] = False
         self.success_buf[envs_idx] = False
         self.tee_off_table_buf[envs_idx] = False
         for key in self.episode_sums:
@@ -590,6 +682,7 @@ class PushTEnv(BaseEnv):
         self.episode_length_buf += 1
 
         actions = th.clamp(actions, min=-1.0, max=1.0)
+        self.actions = actions
         if self.control == "admittance":
             tcp_delta = self._planar_action_to_tcp_delta(actions)
             self._scene.pre_step()
@@ -603,6 +696,9 @@ class PushTEnv(BaseEnv):
 
         self.intersection_ratio = self._tee_projection_to_goal_intersection()
         self.success_buf = self.intersection_ratio >= self.success_thresh
+        # the sim only: a real robot env (e.g. a student under its teacher's config) keeps no contact
+        if self.track_tee_contact and hasattr(self.manipulator, "get_contacts_with"):
+            self._update_tee_contact()
         # copies, the buffers are cleared in place by the reset below
         self.extras["success"] = self.success_buf.clone()
         self.pose_dist = self._tee_to_goal_pose_distance()
@@ -617,6 +713,9 @@ class PushTEnv(BaseEnv):
 
         self.last_pose_dist = self.pose_dist.clone()
         self.last_tcp_dist = self.tcp_dist.clone()
+        self.last_actions = actions.clone()
+        if self.track_tee_contact:
+            self.last_tee_contact = self.tee_contact.clone()
 
         # check env termination (Sets the self.reset_buf)
         env_reset_idx = self._is_episode_complete()
@@ -845,13 +944,40 @@ class PushTEnv(BaseEnv):
         progress = (self.last_tcp_dist - self.tcp_dist) / self.pose_dist_scale
         return progress / self.policy_dt
 
+    def _sample_tcp_start_poses(self, tee_pose: th.Tensor, seeded: bool) -> th.Tensor:
+        """[N, 7] episode start poses of the TCP for the [N, 7] `tee_pose`s (see `tcp_start_randomization`)."""
+        num = tee_pose.shape[0]
+        poses = th.tensor(
+            [*self.tcp_start_xy, self.tcp_height, *self.tcp_quat],
+            device=self.device,
+            dtype=th.float32,
+        ).repeat(num, 1)
+        if seeded or self.tcp_start_rand_prob <= 0.0:
+            return poses
+        u = th.rand(num, 3, device=self.device)
+        (x0, x1), (y0, y1) = self.tcp_start_rand_x, self.tcp_start_rand_y
+        xy = th.stack([x0 + u[:, 1] * (x1 - x0), y0 + u[:, 2] * (y1 - y0)], dim=-1)
+        dist = self._xy_to_tee_footprint_distance(xy, tee_pose)
+        moved = (u[:, 0] < self.tcp_start_rand_prob) & (
+            dist >= self.tcp_start_rand_min_tee_dist
+        )
+        poses[moved, :2] = xy[moved]
+        return poses
+
     def _tcp_to_tee_footprint_distance(self) -> th.Tensor:
         """
         Planar distance from the TCP to the closest point of the tee footprint, i.e. the
         spot the TCP can actually reach, instead of the tee origin lying inside the crossbar.
         """
-        tcp_xy = self.manipulator.get_tcp_pose()[:, :2]
-        tee_pose = self.object.get_pose()
+        return self._xy_to_tee_footprint_distance(
+            self.manipulator.get_tcp_pose()[:, :2], self.object.get_pose()
+        )
+
+    def _xy_to_tee_footprint_distance(
+        self, xy: th.Tensor, tee_pose: th.Tensor
+    ) -> th.Tensor:
+        """Planar distance from the [N, 2] `xy` points to the footprints of the [N, 7] `tee_pose`s."""
+        tcp_xy = xy
         yaw = quat_to_z_euler(tee_pose[:, 3:])
         # TCP expressed in the tee frame
         local = self._rotate_xy(tcp_xy - tee_pose[:, :2], -yaw)
@@ -863,6 +989,39 @@ class PushTEnv(BaseEnv):
             q = (local - c).abs() - h
             dists.append(th.linalg.vector_norm(th.clamp(q, min=0.0), dim=-1))
         return th.stack(dists, dim=-1).min(dim=-1).values
+
+    def _action_l2_weight(self) -> th.Tensor:
+        """[N] the `action_l2` weight at the TCP distance to the tee footprint (1 near the tee, 0 far from it)."""
+        if self.action_l2_far_m is None:
+            return th.ones_like(self.tcp_dist)
+        span = self.action_l2_far_m - self.action_l2_near_m
+        return ((self.action_l2_far_m - self.tcp_dist) / span).clamp(0.0, 1.0)
+
+    def _reward_action_l2(self) -> th.Tensor:
+        return self._action_l2_weight() * (self.actions**2).sum(dim=-1)
+
+    def _reward_action_rate(self) -> th.Tensor:
+        change = ((self.actions - self.last_actions) ** 2).sum(dim=-1)
+        # no previous action at an episode's first step
+        return th.where(self.episode_length_buf > 1, change, th.zeros_like(change))
+
+    def _update_tee_contact(self) -> None:
+        self.tee_contact = self.manipulator.get_contacts_with(self.object).bool()
+        broken = (
+            self.last_tee_contact & ~self.tee_contact & (self.episode_length_buf > 1)
+        )
+        self.tee_contact_steps += self.tee_contact.float()
+        self.tee_contact_breaks += broken.float()
+
+    def _reward_tee_contact(self) -> th.Tensor:
+        paid = self.tee_contact & ~self.success_buf
+        if self.tee_contact_productive:
+            paid = paid & (self.pose_dist < self.last_pose_dist)
+        return paid.float()
+
+    def _reward_tee_contact_break(self) -> th.Tensor:
+        broken = self.last_tee_contact & ~self.tee_contact
+        return (broken & (self.episode_length_buf > 1)).float()
 
     def _reward_success_bonus(self) -> th.Tensor:
         # divided by dt, so the scale is the bonus value of a single successful step

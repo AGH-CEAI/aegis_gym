@@ -262,3 +262,95 @@ def test_policies_without_a_latent_pose_record_no_pose_errors(tmp_path):
         policy=lambda obs: th.zeros(NUM_ENVS, 2), iteration=0
     )
     assert "mean_latent_pose_err_cm" not in metrics
+
+
+def test_an_image_condition_is_in_the_titles_and_reads_the_images_through_the_wrappers(
+    tmp_path,
+):
+    nominal = _evaluator(_SeededEnv(), tmp_path)
+    blackout = PolicyEvaluator(
+        env=_SeededEnv(), seeds=SEEDS, out_dir=tmp_path, condition="blackout_cam_scene"
+    )
+
+    assert blackout.title_suffix == "_blackout_cam_scene"
+    assert blackout.augments_images and not nominal.augments_images
+
+
+def test_a_tag_only_renames_the_titles(tmp_path):
+    tagged = PolicyEvaluator(env=_SeededEnv(), seeds=SEEDS, out_dir=tmp_path, tag="c1")
+    both = PolicyEvaluator(
+        env=_SeededEnv(),
+        seeds=SEEDS,
+        out_dir=tmp_path,
+        condition="blackout_cam_scene",
+        tag="c1",
+    )
+
+    assert tagged.title_suffix == "_c1" and not tagged.augments_images
+    assert both.title_suffix == "_blackout_cam_scene_c1"
+
+
+def test_the_gate_statistics_are_the_mean_over_the_steps(tmp_path):
+    weights = iter([0.2, 0.4] * 100)
+
+    class _GatedPolicy:
+        def __call__(self, obs: th.Tensor) -> th.Tensor:
+            self.weight = next(weights)
+            return th.zeros(NUM_ENVS, 2)
+
+        def fusion_stats(self) -> dict[str, float]:
+            return {"weight_cam_scene": self.weight}
+
+    metrics = _evaluator(_SeededEnv(), tmp_path).evaluate(
+        policy=_GatedPolicy(), iteration=0, titles=["eval"]
+    )
+
+    assert metrics["gate_weight_cam_scene"] == pytest.approx(0.3, abs=0.02)
+
+
+def test_dr_and_blackout_evaluations_step_and_reseed_wrapper(tmp_path):
+    from aegis_gym.envs.wrappers.base_wrapper import BaseEnvWrapper
+
+    class _TrackingWrapper(BaseEnvWrapper):
+        _scene = None
+
+        def __init__(self, env):
+            super().__init__(env)
+            self.step_count = 0
+            self.resampled_colors: list[float] = []
+
+        def apply_domain_randomization(self, envs_idx: th.Tensor) -> None:
+            self._env.apply_domain_randomization(envs_idx)
+            self.resampled_colors.append(float(th.rand(1)))
+
+        def resample_augmentation(self) -> None:
+            self.resampled_colors.append(float(th.rand(1)))
+
+        def step(self, actions: th.Tensor):
+            self.step_count += 1
+            return self._env.step(actions)
+
+    # DR evaluation: steps through wrapper so wrapper episode clocks advance
+    dr_wrapper = _TrackingWrapper(_SeededEnv())
+    _evaluator(dr_wrapper, tmp_path, dr_seed=7).evaluate(
+        policy=lambda obs: th.zeros(NUM_ENVS, 2), iteration=0
+    )
+    assert dr_wrapper.step_count > 0
+    assert len(dr_wrapper.resampled_colors) == 3
+
+    # Image-only condition (e.g. --eval-camera-blackout) in nominal domain:
+    # resamples wrapper per wave deterministically and keeps scene physics nominal
+    def run_blackout() -> _TrackingWrapper:
+        w = _TrackingWrapper(_SeededEnv())
+        PolicyEvaluator(
+            env=w, seeds=SEEDS, out_dir=tmp_path, condition="blackout_cam_scene"
+        ).evaluate(policy=lambda obs: th.zeros(NUM_ENVS, 2), iteration=0)
+        return w
+
+    first = run_blackout()
+    second = run_blackout()
+    assert first.step_count > 0
+    assert first._env.randomizations == []  # scene physics stays nominal
+    assert len(first.resampled_colors) == 3  # redrawn once per wave
+    assert len(set(first.resampled_colors)) == 3
+    assert first.resampled_colors == second.resampled_colors
