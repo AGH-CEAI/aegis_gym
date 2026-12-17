@@ -10,6 +10,7 @@ from .env import EnvCfg
 from .logger import LoggerCfg
 from .rl import RLCfg
 from .robot import RobotCfg
+from .sim import SimCfg
 
 
 @dataclass(slots=True, frozen=True)
@@ -18,6 +19,7 @@ class ExpConfig:
     rl_cfg: RLCfg
     bc_cfg: BCCfg
     env_cfg: EnvCfg
+    sim_cfg: SimCfg
     robot_cfg: RobotCfg
     dr_cfg: DomainRandomizationCfg
     debug_cfg: DebugCfg
