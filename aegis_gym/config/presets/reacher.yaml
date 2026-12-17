@@ -1,4 +1,8 @@
 # PPO configuration for the reacher environment.
+env:
+  # 0.1 rad/s (default) turns the TCP by at most 29 deg in the 5 s episode, but the target yaw is drawn from +-45 deg:
+  # ~30% of the episodes were unreachable (success ceiling 0.71). 0.2 rad/s reaches 57 deg.
+  action_max_angular_speed: 0.2  # rad/s
 rl:
   class_name: "OnPolicyRunner" # Number of steps per environment per iteration
   num_steps_per_env: 24  # Number of policy updates
