@@ -371,6 +371,11 @@ def _contact_env(contacts: list[list[bool]], productive: bool = False) -> PushTE
         th.zeros(NUM_ENVS),
     )
     env.tee_contact_run = th.zeros(NUM_ENVS)
+    env.tee_contact_since_raw = th.zeros(NUM_ENVS)
+    env.tee_contact_segment = th.zeros(NUM_ENVS)
+    env.tee_contact_dwell_penalty = th.zeros(NUM_ENVS)
+    env.tee_contact_dwell_steps, env.tee_contact_gap_steps = 10, 0
+    env.tee_contact_gap_m = 0.015
     return env
 
 
@@ -509,3 +514,65 @@ def test_the_tee_contact_streak_is_off_by_default():
     defaults = PushTEnv.get_default_env_specific_dict()
     assert defaults["reward_scales"]["tee_contact_streak"] == 0.0
     assert defaults["tee_contact_streak_steps"] == 10
+
+
+def test_the_contact_filter_bridges_short_gaps_near_the_tee_only():
+    # env 0: a 1-step gap at the tee edge (bridged), env 1: a 1-step gap 5 cm away (not bridged),
+    # env 2: a 3-step gap at the edge, longer than the 2 bridged steps
+    contacts = [
+        [True, True, True],
+        [False, False, False],
+        [True, True, False],
+        [True, True, False],
+        [True, True, True],
+    ]
+    env = _with_rewards(_contact_env(contacts), {"tee_contact_dwell": -1.0})
+    env.tee_contact_gap_steps = 2
+    env._tcp_to_tee_footprint_distance = lambda: th.tensor([0.012, 0.05, 0.012])
+
+    seen = []
+    for _ in range(5):
+        env._step(th.zeros(NUM_ENVS, 2))
+        seen.append(env.tee_contact.tolist())
+
+    assert seen == [
+        [True, True, True],
+        [True, False, True],
+        [True, True, True],
+        [True, True, False],
+        [True, True, True],
+    ]
+
+
+def test_the_contact_dwell_penalizes_the_short_segments_of_either_state():
+    # env 0: contact through, env 1: 2 steps of contact then a long gap, env 2: a 1-step retreat
+    contacts = [
+        [True, True, True],
+        [True, True, False],
+        [True, False, True],
+        [True, False, True],
+        [True, False, True],
+    ]
+    env = _with_rewards(_contact_env(contacts), {"tee_contact_dwell": -1.0})
+    env.tee_contact_dwell_steps = 4
+
+    rewards = [env._step(th.zeros(NUM_ENVS, 2))[1].tolist() for _ in range(5)]
+
+    # env 1: its 2-step touch ends (1 - 2/4); env 2: its 1-step touch ends, then its 1-step retreat (1 - 1/4 each);
+    # the episode's first step never counts
+    assert rewards == [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, -0.75],
+        [0.0, -0.5, -0.75],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ]
+
+
+def test_the_contact_hysteresis_is_off_by_default():
+    defaults = PushTEnv.get_default_env_specific_dict()
+    assert defaults["reward_scales"]["tee_contact_dwell"] == 0.0
+    assert (defaults["tee_contact_gap_steps"], defaults["tee_contact_dwell_steps"]) == (
+        0,
+        10,
+    )

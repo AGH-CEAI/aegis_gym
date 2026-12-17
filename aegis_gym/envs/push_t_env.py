@@ -132,9 +132,17 @@ class PushTEnv(BaseEnv):
         self.action_l2_far_m = env_dict["action_l2_far_m"]
         self.track_tee_contact = env_dict["log_tee_contact"] or any(
             self.reward_scales.get(name, 0.0) != 0.0
-            for name in ("tee_contact", "tee_contact_break", "tee_contact_streak")
+            for name in (
+                "tee_contact",
+                "tee_contact_break",
+                "tee_contact_streak",
+                "tee_contact_dwell",
+            )
         )
         self.tee_contact_streak_steps = env_dict["tee_contact_streak_steps"]
+        self.tee_contact_dwell_steps = env_dict["tee_contact_dwell_steps"]
+        self.tee_contact_gap_steps = env_dict["tee_contact_gap_steps"]
+        self.tee_contact_gap_m = env_dict["tee_contact_gap_m"]
 
         self.success_thresh = env_dict["success_intersection_thresh"]
         self.pose_dist_scale = env_dict["pose_dist_scale"]
@@ -210,8 +218,18 @@ class PushTEnv(BaseEnv):
                 # uninterrupted contact step, paid only in the steps the tee gets closer to the goal (and isn't at it);
                 # a positive scale rewards sustained pushing over touch-and-retreat
                 "tee_contact_streak": 0.0,
+                # contact hysteresis: at each change of the (filtered) contact state, max(0, 1 - n / K) for the n steps
+                # of the segment that ends (contact or no contact), K `tee_contact_dwell_steps`; a negative scale
+                # penalizes the short touches and the short retreats alike, neutral to the time in contact
+                "tee_contact_dwell": 0.0,
             },
             "tee_contact_streak_steps": 10,
+            "tee_contact_dwell_steps": 10,
+            # the contact kept through gaps of up to `tee_contact_gap_steps` raw no-contact steps while the TCP stays
+            # within `tee_contact_gap_m` of the tee footprint (the finger sliding along an edge flickers the sim contact);
+            # used by the contact rewards and metrics, 0: the raw contact
+            "tee_contact_gap_steps": 0,
+            "tee_contact_gap_m": 0.015,
             # the `action_l2` weight over the TCP distance to the tee footprint [m]: 1 up to `near`, linearly 0 at `far`;
             # `far` None: the whole workspace (a global control cost)
             "action_l2_near_m": 0.05,
@@ -533,6 +551,9 @@ class PushTEnv(BaseEnv):
         self.tee_contact_steps = th.zeros_like(self.pose_dist)
         self.tee_contact_breaks = th.zeros_like(self.pose_dist)
         self.tee_contact_run = th.zeros_like(self.pose_dist)
+        self.tee_contact_since_raw = th.zeros_like(self.pose_dist)
+        self.tee_contact_segment = th.zeros_like(self.pose_dist)
+        self.tee_contact_dwell_penalty = th.zeros_like(self.pose_dist)
 
         self.extras = {}
         self.extras["observations"] = {}
@@ -594,6 +615,9 @@ class PushTEnv(BaseEnv):
             self.tee_contact[envs_idx] = False
             self.last_tee_contact[envs_idx] = False
             self.tee_contact_run[envs_idx] = 0.0
+            self.tee_contact_since_raw[envs_idx] = 0.0
+            self.tee_contact_segment[envs_idx] = 0.0
+            self.tee_contact_dwell_penalty[envs_idx] = 0.0
         self.success_buf[envs_idx] = False
         self.tee_off_table_buf[envs_idx] = False
         for key in self.episode_sums:
@@ -704,13 +728,13 @@ class PushTEnv(BaseEnv):
 
         self.intersection_ratio = self._tee_projection_to_goal_intersection()
         self.success_buf = self.intersection_ratio >= self.success_thresh
-        # the sim only: a real robot env (e.g. a student under its teacher's config) keeps no contact
-        if self.track_tee_contact and hasattr(self.manipulator, "get_contacts_with"):
-            self._update_tee_contact()
         # copies, the buffers are cleared in place by the reset below
         self.extras["success"] = self.success_buf.clone()
         self.pose_dist = self._tee_to_goal_pose_distance()
         self.tcp_dist = self._tcp_to_tee_footprint_distance()
+        # the sim only: a real robot env (e.g. a student under its teacher's config) keeps no contact
+        if self.track_tee_contact and hasattr(self.manipulator, "get_contacts_with"):
+            self._update_tee_contact()
 
         # compute reward based on task, before the reset replaces the terminal state
         reward = th.zeros(self.num_envs, device=self.device, dtype=th.float32)
@@ -1014,7 +1038,32 @@ class PushTEnv(BaseEnv):
         return th.where(self.episode_length_buf > 1, change, th.zeros_like(change))
 
     def _update_tee_contact(self) -> None:
-        self.tee_contact = self.manipulator.get_contacts_with(self.object).bool()
+        raw = self.manipulator.get_contacts_with(self.object).bool()
+        if self.tee_contact_gap_steps > 0:
+            self.tee_contact_since_raw = th.where(
+                raw,
+                th.zeros_like(self.tee_contact_since_raw),
+                self.tee_contact_since_raw + 1.0,
+            )
+            bridged = (
+                self.last_tee_contact
+                & (self.tee_contact_since_raw <= self.tee_contact_gap_steps)
+                & (self.tcp_dist <= self.tee_contact_gap_m)
+            )
+            self.tee_contact = raw | bridged
+        else:
+            self.tee_contact = raw
+        first = self.episode_length_buf <= 1
+        changed = (self.tee_contact != self.last_tee_contact) & ~first
+        short = (1.0 - self.tee_contact_segment / self.tee_contact_dwell_steps).clamp(
+            min=0.0
+        )
+        self.tee_contact_dwell_penalty = th.where(changed, short, th.zeros_like(short))
+        self.tee_contact_segment = th.where(
+            changed | first,
+            th.ones_like(self.tee_contact_segment),
+            self.tee_contact_segment + 1.0,
+        )
         broken = (
             self.last_tee_contact & ~self.tee_contact & (self.episode_length_buf > 1)
         )
@@ -1040,6 +1089,9 @@ class PushTEnv(BaseEnv):
             & (self.pose_dist < self.last_pose_dist)
         )
         return ramp * paid.float()
+
+    def _reward_tee_contact_dwell(self) -> th.Tensor:
+        return self.tee_contact_dwell_penalty
 
     def _reward_tee_contact_break(self) -> th.Tensor:
         broken = self.last_tee_contact & ~self.tee_contact
