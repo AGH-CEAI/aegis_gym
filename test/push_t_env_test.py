@@ -370,6 +370,7 @@ def _contact_env(contacts: list[list[bool]], productive: bool = False) -> PushTE
         th.zeros(NUM_ENVS),
         th.zeros(NUM_ENVS),
     )
+    env.tee_contact_run = th.zeros(NUM_ENVS)
     return env
 
 
@@ -480,3 +481,31 @@ def test_the_action_l2_cost_is_off_by_default():
     defaults = PushTEnv.get_default_env_specific_dict()
     assert defaults["reward_scales"]["action_l2"] == 0.0
     assert (defaults["action_l2_near_m"], defaults["action_l2_far_m"]) == (0.05, 0.10)
+
+
+def test_the_tee_contact_streak_grows_with_the_uninterrupted_contact_while_the_tee_gets_closer():
+    # per step (rows) and env (columns); env 0: 3 contact steps, env 1: contact, break, contact,
+    # env 2: contact while the tee gets farther from the goal
+    contacts = [[True, True, True], [True, False, True], [True, True, True]]
+    env = _with_rewards(_contact_env(contacts), {"tee_contact_streak": 1.0})
+    env.tee_contact_streak_steps = 2
+    dists = iter(
+        [
+            th.tensor([0.09, 0.09, 0.11]),
+            th.tensor([0.08, 0.08, 0.12]),
+            th.tensor([0.07, 0.07, 0.13]),
+        ]
+    )
+    env._tee_to_goal_pose_distance = lambda: next(dists)
+    env.last_pose_dist = th.tensor([0.10, 0.10, 0.10])
+
+    rewards = [env._step(th.zeros(NUM_ENVS, 2))[1].tolist() for _ in range(3)]
+
+    # the ramp min(k, 2) / 2: env 1 restarts after its break, env 2 is never paid
+    assert rewards == [[0.5, 0.5, 0.0], [1.0, 0.0, 0.0], [1.0, 0.5, 0.0]]
+
+
+def test_the_tee_contact_streak_is_off_by_default():
+    defaults = PushTEnv.get_default_env_specific_dict()
+    assert defaults["reward_scales"]["tee_contact_streak"] == 0.0
+    assert defaults["tee_contact_streak_steps"] == 10

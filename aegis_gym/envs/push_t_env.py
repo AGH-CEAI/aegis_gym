@@ -132,8 +132,9 @@ class PushTEnv(BaseEnv):
         self.action_l2_far_m = env_dict["action_l2_far_m"]
         self.track_tee_contact = env_dict["log_tee_contact"] or any(
             self.reward_scales.get(name, 0.0) != 0.0
-            for name in ("tee_contact", "tee_contact_break")
+            for name in ("tee_contact", "tee_contact_break", "tee_contact_streak")
         )
+        self.tee_contact_streak_steps = env_dict["tee_contact_streak_steps"]
 
         self.success_thresh = env_dict["success_intersection_thresh"]
         self.pose_dist_scale = env_dict["pose_dist_scale"]
@@ -205,7 +206,12 @@ class PushTEnv(BaseEnv):
                 # ||a_t||^2 of the policy's (clipped) actions near the tee (see `action_l2_near_m`): a negative scale
                 # is an L2 control cost, the time-optimal bang-bang pushing becomes a continuous feedback law there
                 "action_l2": 0.0,
+                # continuous pushing: min(k, `tee_contact_streak_steps`) / `tee_contact_streak_steps` for the k-th
+                # uninterrupted contact step, paid only in the steps the tee gets closer to the goal (and isn't at it);
+                # a positive scale rewards sustained pushing over touch-and-retreat
+                "tee_contact_streak": 0.0,
             },
+            "tee_contact_streak_steps": 10,
             # the `action_l2` weight over the TCP distance to the tee footprint [m]: 1 up to `near`, linearly 0 at `far`;
             # `far` None: the whole workspace (a global control cost)
             "action_l2_near_m": 0.05,
@@ -526,6 +532,7 @@ class PushTEnv(BaseEnv):
         self.last_tee_contact = th.zeros_like(self.success_buf)
         self.tee_contact_steps = th.zeros_like(self.pose_dist)
         self.tee_contact_breaks = th.zeros_like(self.pose_dist)
+        self.tee_contact_run = th.zeros_like(self.pose_dist)
 
         self.extras = {}
         self.extras["observations"] = {}
@@ -586,6 +593,7 @@ class PushTEnv(BaseEnv):
             self.tee_contact_breaks[envs_idx] = 0.0
             self.tee_contact[envs_idx] = False
             self.last_tee_contact[envs_idx] = False
+            self.tee_contact_run[envs_idx] = 0.0
         self.success_buf[envs_idx] = False
         self.tee_off_table_buf[envs_idx] = False
         for key in self.episode_sums:
@@ -1011,6 +1019,11 @@ class PushTEnv(BaseEnv):
             self.last_tee_contact & ~self.tee_contact & (self.episode_length_buf > 1)
         )
         self.tee_contact_steps += self.tee_contact.float()
+        self.tee_contact_run = th.where(
+            self.tee_contact,
+            self.tee_contact_run + 1.0,
+            th.zeros_like(self.tee_contact_run),
+        )
         self.tee_contact_breaks += broken.float()
 
     def _reward_tee_contact(self) -> th.Tensor:
@@ -1018,6 +1031,15 @@ class PushTEnv(BaseEnv):
         if self.tee_contact_productive:
             paid = paid & (self.pose_dist < self.last_pose_dist)
         return paid.float()
+
+    def _reward_tee_contact_streak(self) -> th.Tensor:
+        ramp = (self.tee_contact_run / self.tee_contact_streak_steps).clamp(max=1.0)
+        paid = (
+            self.tee_contact
+            & ~self.success_buf
+            & (self.pose_dist < self.last_pose_dist)
+        )
+        return ramp * paid.float()
 
     def _reward_tee_contact_break(self) -> th.Tensor:
         broken = self.last_tee_contact & ~self.tee_contact
