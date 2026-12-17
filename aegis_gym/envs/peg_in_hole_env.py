@@ -953,6 +953,7 @@ class PegInHoleEnv(BaseEnv):
         [N, 4] actions of an oracle policy reading the true state, for the smoke runs: P
         controllers of `gain` [1/s] aligning the peg above the opening, then inserting it.
         """
+        # TODO(issue#200) Add docstring for oracle policy
         aligned = (self.xy_err < 0.5 * self.clearance) & (
             self.yaw_err.abs() < math.radians(2.0)
         )
