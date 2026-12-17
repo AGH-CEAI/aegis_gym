@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- [PR-195](https://github.com/AGH-CEAI/aegis_gym/pull/195) - The checkpoints are registered in ClearML only as the task's output models (`model_<N>`, `checkpoint_<N>`, `model_best`, the latter updated in place), uploaded to the task's output destination (the `default_output_uri`, otherwise the files server; also under the ClearML agent). They were stored twice: as a task artifact and as an output model of ClearML's PyTorch binding, now off. The loaders (`eval.py`, the policy preview, the BC teacher and the resume) read the output models and fall back to the artifacts of the older tasks, the local `file://` files of their models only as the last resort. A `model_best` is uploaded before the training goes on; a failed upload or an unavailable output destination is only logged.
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -Sub-stepped coupled admittance + physics loop (`admittance_substeps: 2` by default, configurable divisor of `sim_substeps`) with substep contact aggregation (`get_contacts_with`), step-averaged F/T wrench, combined `_velocity_ik_pair()` Jacobian factorization, and clean velocity-lag tracking model (`admittance_humble_spring: False`, `admittance_tracking_lag_s: 0.055`, calibrated to ~43.9 ms on real UR5e trajectories).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -`_inertial_wrench_world()` scales downstream link inertia to the calibrated `ft_payload_mass` (`1.3591 kg`) and uses `_physics_step_dt` (invariant to `admittance_substeps`).
 
@@ -38,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 ### Fixed
 
+- [PR-195](https://github.com/AGH-CEAI/aegis_gym/pull/195) - `--resume --load-bc-task-id`, `eval.py --load-bc-task-id` and `--preview-checkpoints -a bc` find the BC checkpoints of the ClearML task (`checkpoint_<N>`, they looked for `model_<N>`).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -`GenesisManipulator._tare_envs()` now records per-env gravity-at-bias via `BaseManipulator.note_ft_bias_pose(mask=...)`, fixing a `-13.33 N` false gravity offset in `get_ft_wrench_compensated()` after admittance activation.
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -Fixed in-place mutation of `RobotCfg.default_arm_dof` during `GenesisManipulator._setup_config()`.
 - [PR-190](https://github.com/AGH-CEAI/aegis_gym/pull/190) - `eval.py` runs a BC student through `make_visual_bc_policy()` (its configured `state_obs`, was the TCP pose only, and a memory's state), without the autograd graph, and the loaded BC student is in the eval mode (the BatchNorm running statistics, was the acting batch's).

@@ -1,6 +1,7 @@
 import inspect
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch as th
@@ -9,7 +10,13 @@ from rsl_rl.models import MLPModel
 from rsl_rl.utils import LogWriter, resolve_callable
 from tensordict import TensorDict
 
-from aegis_gym.aux.logging.clearml_writer import ClearMLLogWriter
+import train
+from aegis_gym.aux.logging import clearml_writer
+from aegis_gym.aux.logging.clearml_writer import (
+    ClearMLLogWriter,
+    ensure_output_destination,
+)
+from aegis_gym.config.types import Algorithm, Control
 from aegis_gym.runners import bc_runner, on_policy_runner
 from aegis_gym.runners.on_policy_runner import _detach_inputs, _reinit_last_linear
 from aegis_gym.runners.writer_cfg import CLEARML_WRITER
@@ -101,6 +108,94 @@ def test_clearml_writer_stop_keeps_the_task_and_the_writer_open():
     source = inspect.getsource(ClearMLLogWriter.stop)
     assert "close()" not in source
     assert "flush()" in source
+
+
+def test_clearml_writer_task_binds_no_pytorch_checkpoints(monkeypatch, tmp_path):
+    task = SimpleNamespace(output_uri=None)
+    init = MagicMock(return_value=task)
+    monkeypatch.setattr(clearml_writer.Task, "current_task", lambda: None)
+    monkeypatch.setattr(clearml_writer.Task, "init", init)
+
+    ClearMLLogWriter(log_dir=str(tmp_path), project_name="PUSH_T")
+
+    frameworks = init.call_args.kwargs["auto_connect_frameworks"]
+    assert frameworks == {"tensorboard": False, "pytorch": False}
+    assert task.output_uri is True
+
+
+def test_training_task_binds_no_pytorch_checkpoints(monkeypatch):
+    init = MagicMock()
+    monkeypatch.setattr(train.Task, "init", init)
+
+    train.init_clearml_task(
+        project_name="PUSH_T", algorithm=Algorithm.BC, control=Control.SIM, exp_name="x"
+    )
+
+    assert init.call_args.kwargs["auto_connect_frameworks"] == {"pytorch": False}
+
+
+@pytest.mark.parametrize(
+    ("destination", "expected"),
+    [(None, True), ("", True), ("s3://bucket/models", "s3://bucket/models")],
+)
+def test_output_models_are_uploaded_to_the_task_destination(destination, expected):
+    task = SimpleNamespace(output_uri=destination)
+
+    ensure_output_destination(task)
+
+    # True: the default destination, see `Task.output_uri`
+    assert task.output_uri == expected
+
+
+def test_checkpoints_are_the_task_output_models_only(monkeypatch):
+    output_model = MagicMock(side_effect=lambda **kwargs: MagicMock(init=kwargs))
+    monkeypatch.setattr(clearml_writer, "OutputModel", output_model)
+    writer = object.__new__(ClearMLLogWriter)
+    writer.task = MagicMock()
+    writer.task.name = "PUSH_T_rl"
+    writer._checkpoint_models = {}
+
+    writer.save_model("/tmp/logs/model_100.pt", it=100)
+    writer.save_model("/tmp/logs/model_best.pt", it=90)
+    writer.save_model("/tmp/logs/model_best.pt", it=140)
+
+    writer.task.upload_artifact.assert_not_called()
+    created = [call.kwargs for call in output_model.call_args_list]
+    assert [kwargs["name"] for kwargs in created] == [
+        "PUSH_T_rl / model_100",
+        "PUSH_T_rl / model_best",
+    ]
+    assert all(kwargs["task"] is writer.task for kwargs in created)
+    best = writer._checkpoint_models["model_best"].update_weights.call_args_list
+    assert [call.kwargs["iteration"] for call in best] == [90, 140]
+    for call in best:
+        assert call.kwargs["weights_filename"] == "/tmp/logs/model_best.pt"
+        # the resume and the evaluation load the local file
+        assert call.kwargs["auto_delete_file"] is False
+        # uploaded before the next save overwrites the file
+        assert call.kwargs["async_enable"] is False
+    (model_100,) = writer._checkpoint_models["model_100"].update_weights.call_args_list
+    assert model_100.kwargs["async_enable"] is True
+
+
+def test_failed_checkpoint_upload_is_only_logged(monkeypatch):
+    model = MagicMock(**{"update_weights.side_effect": ValueError("files server down")})
+    monkeypatch.setattr(clearml_writer, "OutputModel", MagicMock(return_value=model))
+    writer = object.__new__(ClearMLLogWriter)
+    writer.task = MagicMock()
+    writer._checkpoint_models = {}
+
+    writer.save_model("/tmp/logs/model_best.pt", it=90)
+
+
+def test_unavailable_output_destination_is_only_logged():
+    class _Task:
+        output_uri = None
+
+        def __setattr__(self, name, value):
+            raise ValueError("Could not get access credentials")
+
+    ensure_output_destination(_Task())
 
 
 def _writer_with_fake_task(log_cfg_as_hyperparams: bool):
