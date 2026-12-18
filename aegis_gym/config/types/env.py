@@ -25,3 +25,7 @@ class EnvCfg(BaseCfg):
     workbench_size: list[float]
     env_specific_dict: dict
     obs_lead_s: float = 0.01
+    # the sim table's friction; Genesis takes the larger of the two touching surfaces' coefficients, so an object on the
+    # table never slides below it: keep it low (e.g. 0.01) for the object's own friction and its domain
+    # randomization to decide the object-table friction
+    table_friction: float = 0.6

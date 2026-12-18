@@ -102,6 +102,7 @@ class GenesisScene(BaseScene):
         self.cameras_setup = self._cfg_env.cameras_setup
         self.table_size = self._cfg_env.table_size
         self.workbench_size = self._cfg_env.workbench_size
+        self.table_friction = self._cfg_env.table_friction
 
         self.ctrl_dt = self._cfg_env.ctrl_dt
         self.policy_dt = self._cfg_env.policy_dt
@@ -214,7 +215,9 @@ class GenesisScene(BaseScene):
                 fixed=True,
             ),
             surface=gs.surfaces.Default(color=(1.0, 0.96, 0.92)),
-            material=gs.materials.Rigid(friction=0.6, coup_friction=0.6),
+            material=gs.materials.Rigid(
+                friction=self.table_friction, coup_friction=self.table_friction
+            ),
         )
 
     def _setup_create_cameras(
@@ -666,6 +669,7 @@ class GenesisScene(BaseScene):
             tracking_lag_s=tracking_lag,
             envs_idx=envs_idx,
         )
+
     def _rand_object_color(self, envs_idx: th.Tensor) -> None:
         cfg = self._cfg_dr.object_color
         if not cfg.enabled or self._object_colors is None:
