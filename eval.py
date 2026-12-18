@@ -34,6 +34,7 @@ from aegis_gym.runners.policy_preview import (
     get_preview_target_task,
     make_visual_bc_policy,
     preview_iteration,
+    reset_policy_memory,
 )
 from train import (
     DEFAULT_FINAL_EVAL_EPISODES,
@@ -357,9 +358,11 @@ def run_eval(
 
     # without the graph: a memory's state would carry it through the whole run
     with th.inference_mode():
+        reset_policy_memory(policy)
         for _ in tqdm(range(max_steps), desc="Evaluation", unit="step"):
             actions = policy(obs)
-            obs, rews, _dones, _infos = env.step(actions)
+            obs, rews, dones, _infos = env.step(actions)
+            reset_policy_memory(policy, dones)
 
             total_rewards += rews
             episode_lengths += 1

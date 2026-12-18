@@ -34,6 +34,18 @@ class InferencePolicy(Protocol):
     def __call__(self, obs: TensorDict, /) -> th.Tensor: ...
 
 
+def reset_policy_memory(
+    policy: InferencePolicy, dones: th.Tensor | None = None
+) -> None:
+    """
+    Resets the hidden state of a recurrent RL actor (rsl_rl ``is_recurrent``): of every env without
+    `dones`, else of the envs whose episode has ended. The rollouts of the training reset it
+    themselves; a no-op for the other policies (the BC students carry their memory themselves).
+    """
+    if getattr(policy, "is_recurrent", False):
+        policy.reset(dones)  # type: ignore[attr-defined]
+
+
 @runtime_checkable
 class LatentPosePolicy(InferencePolicy, Protocol):
     """
@@ -112,6 +124,7 @@ class PolicyPreviewRecorder:
         obs = env.reset_seeded(
             envs_idx=th.arange(n, device=env.device), seeds=self._seeds
         )
+        reset_policy_memory(policy)
 
         policy_dt = env.get_policy_dt()
         fps = max(1, round(1 / policy_dt))
@@ -133,6 +146,7 @@ class PolicyPreviewRecorder:
             for _ in range(max_steps):
                 actions = policy(obs)
                 obs, rewards, dones, extras = env.step(actions)
+                reset_policy_memory(policy, dones)
 
                 rewards_np = rewards[:n].cpu().numpy()
                 dones_np = dones[:n].cpu().numpy().astype(bool)

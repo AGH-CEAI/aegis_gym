@@ -211,3 +211,80 @@ def test_readout_model_from_the_attn_preset_trains_the_attention_pool():
     ) in actor.readouts:  # maps stored in FP16 (the camera's precision) are accepted
         half[group] = td[group].half()
     th.testing.assert_close(actor(half), out.detach(), atol=1e-2, rtol=1e-2)
+
+
+def _recurrent_actor(td, num_actions=6):
+    from aegis_gym.runners.readout_model import RecurrentReadoutModel
+
+    return RecurrentReadoutModel(
+        td,
+        {"actor": ["policy", "z_scene"], "critic": ["critic"]},
+        "actor",
+        num_actions,
+        readout_cfg={
+            "class_name": "enc_mem_dec.readouts:AttentionPool",
+            "num_heads": 4,
+            "num_queries": 1,
+        },
+        hidden_dims=[32],
+        rnn_type="gru",
+        rnn_hidden_dim=16,
+    )
+
+
+def test_recurrent_readout_batch_update_matches_the_rollout():
+    """The padded-trajectory update (masks + saved hidden state, as rsl_rl's recurrent PPO) gives the actions of the
+    step-by-step rollout with the memory reset at the dones; gradients reach the readout and the RNN."""
+    from rsl_rl.utils import split_and_pad_trajectories
+
+    th.manual_seed(0)
+    T, n = 5, 3
+    env, _ = _fake_env("attention_pool", n=n, cameras=("scene",))
+    steps = []
+    for _ in range(T):
+        _, obs = _fake_env("attention_pool", n=n, cameras=("scene",))
+        steps.append(env._format_rslrl_observations(env._build_agent_observations(obs)))
+    dones = th.zeros(T, n)
+    dones[1, 0] = 1  # env 0: a new episode from step 2
+    dones[3, 2] = 1
+    actor = _recurrent_actor(steps[0])
+    assert actor.is_recurrent
+
+    rollout, hidden = [], []
+    with th.no_grad():
+        for t in range(T):
+            h = actor.get_hidden_state()
+            hidden.append(th.zeros(1, n, 16) if h is None else h.clone())
+            rollout.append(actor(steps[t]))
+            actor.reset(dones[t])
+    rollout = th.stack(rollout)  # (T, n, actions)
+
+    batch = th.stack(steps)  # TensorDict (T, n)
+    padded, masks = split_and_pad_trajectories(batch, dones.unsqueeze(-1))
+    # the hidden state at the first step of every trajectory, in the order of split_and_pad_trajectories
+    last_was_done = th.zeros(T, n, dtype=th.bool)
+    last_was_done[0] = True
+    last_was_done[1:] = dones[:-1].bool()
+    h0 = th.stack(hidden).permute(2, 0, 1, 3)[last_was_done.T].transpose(1, 0)
+    out = actor(padded, masks=masks, hidden_state=h0.contiguous())
+    th.testing.assert_close(out, rollout, atol=1e-5, rtol=1e-5)
+
+    out.sum().backward()
+    assert actor.readouts["z_scene"].queries.grad.abs().sum() > 0
+    assert all(p.grad is not None for p in actor.rnn.parameters())
+
+
+def test_reset_policy_memory_resets_only_recurrent_policies():
+    from aegis_gym.runners.policy_preview import reset_policy_memory
+
+    env, obs = _fake_env("attention_pool", n=2, cameras=("scene",))
+    td = env._format_rslrl_observations(env._build_agent_observations(obs))
+    actor = _recurrent_actor(td)
+    with th.no_grad():
+        actor(td)
+    reset_policy_memory(actor, th.tensor([1.0, 0.0]))
+    h = actor.get_hidden_state()
+    assert th.all(h[:, 0] == 0) and th.any(h[:, 1] != 0)
+    reset_policy_memory(actor)
+    assert actor.get_hidden_state() is None
+    reset_policy_memory(lambda o: o)  # a plain callable: no-op
