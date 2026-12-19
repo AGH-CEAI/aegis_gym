@@ -20,6 +20,7 @@ the RGB frame through the gRPC bridge), so the policy is deployed unchanged. The
 * ``precision``: ``fp16`` as on the OAK-D NPU (RVC2), or ``fp32``.
 """
 
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -27,6 +28,7 @@ import torch as th
 from tensordict import TensorDict
 
 from aegis_gym.config.types import Control, ExpConfig, Modality
+from aegis_gym.envs.objects import BaseBox, ObjectProperties, ObjectType
 from aegis_gym.envs.utils.image_aug import PerCameraImageAugmenter
 
 from .reacher_env import ReacherEnv
@@ -50,7 +52,21 @@ DEFAULT_CAMERA_ENCODER = {
     "pca_dim": None,
     "precision": "fp16",
     "canonicalize_tcp_quat": True,
+    "scene_distractors": False,
 }
+
+_DISTRACTOR_SPECS: tuple[
+    tuple[tuple[float, float, float], tuple[float, float, float], float], ...
+] = (
+    ((0.21, 0.29, 0.0012), (0.96, 0.96, 0.95), 0.00),  # White A4 paper sheet
+    ((0.24, 0.18, 0.0016), (0.16, 0.17, 0.19), 0.00),  # Dark ESD/rubber mat
+    ((0.32, 0.04, 0.025), (0.62, 0.65, 0.68), 0.18),  # 80/20 aluminum profile bar
+    ((0.20, 0.022, 0.015), (0.07, 0.07, 0.08), 0.13),  # Matte black cable/adapter bar
+    ((0.045, 0.055, 0.035), (0.20, 0.52, 0.78), 0.085),  # UR-blue block
+    ((0.04, 0.04, 0.03), (0.88, 0.75, 0.12), 0.085),  # Yellow sensor block
+    ((0.05, 0.035, 0.025), (0.18, 0.62, 0.28), 0.085),  # Green PCB box
+    ((0.035, 0.06, 0.03), (0.66, 0.42, 0.18), 0.085),  # Warm wood/amber block
+)
 
 
 def canonicalize_tcp_pose_quat(tcp_pose: th.Tensor) -> th.Tensor:
@@ -121,6 +137,7 @@ class ReacherVffeEnv(ReacherEnv):
     )  # dtype of the feature maps in the observations (and the rollout storage)
     _canonicalize_tcp_quat: bool = False
     _image_augmenter: PerCameraImageAugmenter | None = None
+    _enable_scene_distractors: bool = False
 
     def __init__(self, scene: BaseScene, cfg: ExpConfig):
         cfg_encoder = {
@@ -131,11 +148,15 @@ class ReacherVffeEnv(ReacherEnv):
         self._canonicalize_tcp_quat = bool(
             cfg_encoder.get("canonicalize_tcp_quat", True)
         )
+        is_real_robot = cfg.args is not None and cfg.args.control_type == Control.ROS
+        self._enable_scene_distractors = (
+            bool(cfg_encoder.get("scene_distractors", False)) and not is_real_robot
+        )
+        self._distractors: list[tuple[BaseBox, tuple[float, float, float], float]] = []
         # the camera computes in FP16 and sends FP16 maps: storing them in FP16 is exact and halves the rollout memory
         if cfg_encoder["precision"] == "fp16":
             self._map_dtype = th.float16
         self._camera_model = build_camera_model(cfg_encoder).to(cfg.get_device())
-        is_real_robot = cfg.args is not None and cfg.args.control_type == Control.ROS
         if cfg.dr_cfg.enabled and cfg.dr_cfg.image_aug.enabled and not is_real_robot:
             width, height = cfg.env_cfg.image_resolution
             self._image_augmenter = PerCameraImageAugmenter(
@@ -147,18 +168,103 @@ class ReacherVffeEnv(ReacherEnv):
             )
         super().__init__(scene=scene, cfg=cfg)
 
+    def _setup_scene(self, cfg: ExpConfig) -> None:
+        super()._setup_scene(cfg=cfg)
+        if not self._enable_scene_distractors:
+            return
+        for i, (dims, color, clearance) in enumerate(_DISTRACTOR_SPECS):
+            prop = ObjectProperties(
+                dims=dims,
+                pose=(-1.5, 0.2 * i, -1.0, 1.0, 0.0, 0.0, 0.0),
+                collision=False,
+                fixed=False,
+                color=color,
+            )
+            box: BaseBox = self._scene.add_entity(
+                entity=ObjectType.BOX, properties=prop
+            )
+            self._distractors.append((box, dims, clearance))
+
+    def _hide_distractors(self, envs_idx: th.Tensor | None = None) -> None:
+        if not self._distractors:
+            return
+        idx = (
+            th.arange(self.num_envs, device=self.device)
+            if envs_idx is None
+            else envs_idx
+        )
+        m = len(idx)
+        if m == 0:
+            return
+        for i, (box, _dims, _clearance) in enumerate(self._distractors):
+            hidden = th.tensor(
+                [-1.5, 0.2 * i, -1.0, 1.0, 0.0, 0.0, 0.0], device=self.device
+            ).expand(m, 7)
+            box.set_pose(pose=hidden.clone(), envs_idx=idx)
+
+    def _randomize_distractors(self, envs_idx: th.Tensor) -> None:
+        if not self._distractors or len(envs_idx) == 0:
+            return
+        m = len(envs_idx)
+        table_top_z = self.table_size[2] - self.workbench_size[2]
+        goal_xy = self.goal_pose[envs_idx, :2]
+        for i, (box, dims, clearance) in enumerate(self._distractors):
+            prob = 0.65 if clearance == 0.0 else 0.55
+            active = th.rand(m, device=self.device) < prob
+            xy = th.stack(
+                [
+                    0.20 + 0.50 * th.rand(m, device=self.device),
+                    -0.34 + 0.68 * th.rand(m, device=self.device),
+                ],
+                dim=-1,
+            )
+            if clearance > 0.0:
+                delta = xy - goal_xy
+                dist = th.linalg.vector_norm(delta, dim=-1, keepdim=True)
+                unit = th.where(
+                    dist > 1e-4,
+                    delta / dist.clamp(min=1e-4),
+                    th.tensor([[1.0, 0.0]], device=self.device),
+                )
+                pushed = goal_xy + unit * (
+                    clearance + 0.03 * th.rand((m, 1), device=self.device)
+                )
+                xy = th.where(dist < clearance, pushed, xy)
+            z = th.full((m, 1), table_top_z + 0.5 * dims[2], device=self.device)
+            yaw = (th.rand(m, device=self.device) * 2.0 - 1.0) * math.pi
+            quat = th.stack(
+                [
+                    th.cos(0.5 * yaw),
+                    th.zeros_like(yaw),
+                    th.zeros_like(yaw),
+                    th.sin(0.5 * yaw),
+                ],
+                dim=-1,
+            )
+            on_pose = th.cat([xy, z, quat], dim=-1)
+            off_pose = th.tensor(
+                [-1.5, 0.2 * i, -1.0, 1.0, 0.0, 0.0, 0.0], device=self.device
+            ).expand(m, 7)
+            pose = th.where(active.unsqueeze(-1), on_pose, off_pose)
+            box.set_pose(pose=pose, envs_idx=envs_idx)
+
     def reset_idx(self, envs_idx: th.Tensor, obj_pose: th.Tensor | None = None) -> None:
         super().reset_idx(envs_idx=envs_idx, obj_pose=obj_pose)
-        if self._image_augmenter is not None and obj_pose is None:
+        if obj_pose is None:
             if self._is_domain_randomized():
-                self._image_augmenter.resample(envs_idx)
+                if self._image_augmenter is not None:
+                    self._image_augmenter.resample(envs_idx)
+                self._randomize_distractors(envs_idx)
             else:
-                self._image_augmenter.clear(envs_idx)
+                if self._image_augmenter is not None:
+                    self._image_augmenter.clear(envs_idx)
+                self._hide_distractors(envs_idx)
 
     @contextmanager
     def nominal_domain(self) -> Iterator[None]:
         if self._image_augmenter is not None:
             self._image_augmenter.clear_all()
+        self._hide_distractors()
         with super().nominal_domain():
             yield
 
@@ -166,6 +272,7 @@ class ReacherVffeEnv(ReacherEnv):
         super().apply_domain_randomization(envs_idx)
         if self._image_augmenter is not None:
             self._image_augmenter.resample(envs_idx)
+        self._randomize_distractors(envs_idx)
 
     def _set_cameras(self, cameras: list[str]) -> None:
         unknown = set(cameras) - set(CAMERA_MODALITIES)

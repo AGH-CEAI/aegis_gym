@@ -31,6 +31,18 @@ class ImageAugCfg(ToggleCfg):
     cutout_count: int = 1
     border_cutout_prob: float = 0.0
     border_max_px: int = 10
+    bg_texture_prob: float = 0.0
+    bg_texture_strength: float = 0.85
+    scene_bg_texture_prob: float | None = None
+    light_gradient_prob: float = 0.0
+    light_gradient_strength: float = 0.45
+    shadow_band_prob: float = 0.0
+    shadow_band_strength: float = 0.50
+    temporal_light_jitter: float = 0.0
+    glare_prob: float = 0.0
+    glare_max_spots: int = 3
+    glare_intensity: float = 0.85
+    scene_cable_prob: float = 0.0
     cutout: CutoutCfg = field(default_factory=CutoutCfg)
 
 

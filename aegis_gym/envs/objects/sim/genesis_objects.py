@@ -18,6 +18,8 @@ class _GenesisPoseMixin:
     ) -> None:
         self._obj.set_pos(pos=pose[:, :3], envs_idx=envs_idx)
         self._obj.set_quat(quat=pose[:, 3:], envs_idx=envs_idx)
+        if not self.properties.collision and not self.properties.fixed:
+            self._obj.zero_all_dofs_velocity(envs_idx=envs_idx)
 
     def _cache_nominal_physics(self) -> None:
         if getattr(self, "_nominal_links_mass", None) is None:
@@ -72,6 +74,11 @@ class GenesisBox(_GenesisPoseMixin, BaseBox):
         self,
     ) -> None:
         p = self.properties
+        material = (
+            gs.materials.Rigid(gravity_compensation=1.0)
+            if (not p.collision and not p.fixed)
+            else None
+        )
         self._obj = self._gs_scene.add_entity(
             gs.morphs.Box(
                 size=p.dims,
@@ -80,7 +87,7 @@ class GenesisBox(_GenesisPoseMixin, BaseBox):
                 fixed=p.fixed,
                 collision=p.collision,
             ),
-            # material=gs.materials.Rigid(gravity_compensation=1),
+            material=material,
             surface=gs.surfaces.Rough(
                 diffuse_texture=gs.textures.ColorTexture(
                     color=p.color,
