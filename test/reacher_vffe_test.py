@@ -368,3 +368,72 @@ def test_two_tool_realdr_preset_builds_actor():
     cls = resolve_callable(actor_cfg.pop("class_name"))
     actor = cls(td, preset["rl"]["obs_groups"], "actor", 6, **actor_cfg)
     assert actor(td).shape == (2, 6)
+
+
+def test_sceneaug_textures_lighting_glare_and_3d_distractor_clearance():
+    from pathlib import Path
+
+    import yaml
+
+    from aegis_gym.config.types import DomainRandomizationCfg
+    from aegis_gym.envs.utils.image_aug import PerCameraImageAugmenter
+
+    preset = yaml.safe_load(
+        (
+            Path(__file__).parent.parent
+            / "aegis_gym/config/presets/reacher_vffe_attn_sceneaug.yaml"
+        ).read_text()
+    )
+    dr_cfg = DomainRandomizationCfg.from_dict(preset["dr"])
+    aug = PerCameraImageAugmenter(
+        cameras=["scene", "tool_left", "tool_right"],
+        num_envs=8,
+        image_hw=(64, 64),
+        cfg=dr_cfg.image_aug,
+        device="cpu",
+    )
+    # Neutral cream table (0.95, 0.94, 0.92) with a crimson target patch (0.85, 0.02, 0.02) in the middle
+    frames = (
+        th.tensor([0.95, 0.94, 0.92]).view(1, 3, 1, 1).expand(24, 3, 64, 64).clone()
+    )
+    frames[:, :, 28:36, 28:36] = th.tensor([0.85, 0.02, 0.02]).view(1, 3, 1, 1)
+
+    th.manual_seed(7)
+    aug.resample(th.arange(8))
+    out1 = aug(frames)
+    out2 = aug(frames)
+    assert out1.shape == (24, 3, 64, 64)
+    assert out1.min() >= 0.0 and out1.max() <= 1.0
+    # Temporal lighting jitter + glare shimmer varies frame to frame within an episode
+    assert not th.allclose(out1, out2)
+    # Spatial texture / lighting / glare creates non-uniform background variance on the formerly flat table
+    bg_patch = out1[:8, :, 4:20, 4:20]
+    assert bg_patch.std() > 0.04
+
+    # 3D distractor clearance pushes solid blocks outside clearance radius of goal_pose and hides in nominal
+    class _DummyBox:
+        def __init__(self):
+            self.last_pose = None
+
+        def set_pose(self, pose, envs_idx=None):
+            self.last_pose = pose.clone()
+
+    env, _ = _fake_env("attention_pool", n=16)
+    env.table_size = (0.8, 0.8, 0.75)
+    env.workbench_size = (0.8, 0.8, 0.75)
+    env.goal_pose = th.zeros((16, 7))
+    env.goal_pose[:, 0] = 0.45
+    env.goal_pose[:, 1] = 0.05
+    b_block = _DummyBox()
+    env._distractors = [(b_block, (0.05, 0.05, 0.03), 0.12)]
+    th.manual_seed(0)
+    env._randomize_distractors(th.arange(16))
+    poses = b_block.last_pose
+    on_table = poses[:, 2] > -0.5
+    assert on_table.any()
+    dists = th.linalg.vector_norm(
+        poses[on_table, :2] - env.goal_pose[on_table, :2], dim=-1
+    )
+    assert (dists >= 0.119).all()
+    env._hide_distractors()
+    assert (b_block.last_pose[:, 2] == -1.0).all()
