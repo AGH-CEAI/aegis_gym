@@ -20,10 +20,14 @@ the RGB frame through the gRPC bridge), so the policy is deployed unchanged. The
 * ``precision``: ``fp16`` as on the OAK-D NPU (RVC2), or ``fp32``.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import torch as th
 from tensordict import TensorDict
 
-from aegis_gym.config.types import ExpConfig, Modality
+from aegis_gym.config.types import Control, ExpConfig, Modality
+from aegis_gym.envs.utils.image_aug import PerCameraImageAugmenter
 
 from .reacher_env import ReacherEnv
 from .registry import register_env
@@ -45,7 +49,19 @@ DEFAULT_CAMERA_ENCODER = {
     "pca_stats": None,
     "pca_dim": None,
     "precision": "fp16",
+    "canonicalize_tcp_quat": True,
 }
+
+
+def canonicalize_tcp_pose_quat(tcp_pose: th.Tensor) -> th.Tensor:
+    """Maps antipodal quaternions ``q`` and ``-q`` to Genesis's downward hemisphere (``qx <= 0``)."""
+    pos, quat = tcp_pose[:, :3], tcp_pose[:, 3:]
+    sign = th.where(
+        quat[:, 1:2].abs() >= 1e-3,
+        th.where(quat[:, 1:2] > 0, -1.0, 1.0),
+        th.where(quat[:, 0:1] < 0, -1.0, 1.0),
+    )
+    return th.cat([pos, quat * sign], dim=-1)
 
 
 class ChannelProjection(th.nn.Module):
@@ -103,6 +119,8 @@ class ReacherVffeEnv(ReacherEnv):
     _map_dtype = (
         th.float32
     )  # dtype of the feature maps in the observations (and the rollout storage)
+    _canonicalize_tcp_quat: bool = False
+    _image_augmenter: PerCameraImageAugmenter | None = None
 
     def __init__(self, scene: BaseScene, cfg: ExpConfig):
         cfg_encoder = {
@@ -110,11 +128,44 @@ class ReacherVffeEnv(ReacherEnv):
             **(cfg.env_cfg.env_specific_dict.get("camera_encoder") or {}),
         }
         self._set_cameras(cfg_encoder["cameras"])
+        self._canonicalize_tcp_quat = bool(
+            cfg_encoder.get("canonicalize_tcp_quat", True)
+        )
         # the camera computes in FP16 and sends FP16 maps: storing them in FP16 is exact and halves the rollout memory
         if cfg_encoder["precision"] == "fp16":
             self._map_dtype = th.float16
         self._camera_model = build_camera_model(cfg_encoder).to(cfg.get_device())
+        is_real_robot = cfg.args is not None and cfg.args.control_type == Control.ROS
+        if cfg.dr_cfg.enabled and cfg.dr_cfg.image_aug.enabled and not is_real_robot:
+            width, height = cfg.env_cfg.image_resolution
+            self._image_augmenter = PerCameraImageAugmenter(
+                cameras=self._cameras,
+                num_envs=cfg.env_cfg.num_envs,
+                image_hw=(height, width),
+                cfg=cfg.dr_cfg.image_aug,
+                device=cfg.get_device(),
+            )
         super().__init__(scene=scene, cfg=cfg)
+
+    def reset_idx(self, envs_idx: th.Tensor, obj_pose: th.Tensor | None = None) -> None:
+        super().reset_idx(envs_idx=envs_idx, obj_pose=obj_pose)
+        if self._image_augmenter is not None and obj_pose is None:
+            if self._is_domain_randomized():
+                self._image_augmenter.resample(envs_idx)
+            else:
+                self._image_augmenter.clear(envs_idx)
+
+    @contextmanager
+    def nominal_domain(self) -> Iterator[None]:
+        if self._image_augmenter is not None:
+            self._image_augmenter.clear_all()
+        with super().nominal_domain():
+            yield
+
+    def apply_domain_randomization(self, envs_idx: th.Tensor) -> None:
+        super().apply_domain_randomization(envs_idx)
+        if self._image_augmenter is not None:
+            self._image_augmenter.resample(envs_idx)
 
     def _set_cameras(self, cameras: list[str]) -> None:
         unknown = set(cameras) - set(CAMERA_MODALITIES)
@@ -151,13 +202,20 @@ class ReacherVffeEnv(ReacherEnv):
         self.extras["observations"]["critic"] = critic_obs
         # one encoder pass over all cameras; clone() leaves inference mode for the policy update
         frames = th.cat([obs[CAMERA_MODALITIES[c]] for c in self._cameras])
+        if self._image_augmenter is not None and self._image_augmenter.is_active:
+            frames = self._image_augmenter(frames)
         zs = self.encode(frames).clone().chunk(len(self._cameras))
+        tcp_pose = (
+            canonicalize_tcp_pose_quat(obs[Modality.TCP_POSE])
+            if self._canonicalize_tcp_quat
+            else obs[Modality.TCP_POSE]
+        )
         # attention_pool: every feature map is its own group z_<camera>, the actor pools them
         if zs[0].ndim == 4:
             for camera, z in zip(self._cameras, zs, strict=True):
                 self.extras["observations"][f"z_{camera}"] = z
-            return obs[Modality.TCP_POSE]
-        return th.cat([obs[Modality.TCP_POSE], *zs], dim=-1)
+            return tcp_pose
+        return th.cat([tcp_pose, *zs], dim=-1)
 
     def _format_rslrl_observations(self, agent_obs: th.Tensor) -> TensorDict:
         """rsl_rl groups: ``policy`` (TCP pose + z_t of the cameras) and ``critic`` (privileged state); use

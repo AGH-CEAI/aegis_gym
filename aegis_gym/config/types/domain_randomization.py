@@ -21,6 +21,16 @@ class ImageAugCfg(ToggleCfg):
     blur_prob: float = 0.30
     blur_kernel_size: int = 3
     blur_sigma: float = 0.8
+    blur_sigma_min: float = 0.0
+    tool_blur_prob: float | None = None
+    tool_blur_sigma_min: float | None = None
+    tool_blur_sigma: float | None = None
+    downscale_prob: float = 0.0
+    downscale_size: int = 64
+    cutout_random_color: bool = False
+    cutout_count: int = 1
+    border_cutout_prob: float = 0.0
+    border_max_px: int = 10
     cutout: CutoutCfg = field(default_factory=CutoutCfg)
 
 
