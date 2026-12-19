@@ -288,3 +288,83 @@ def test_reset_policy_memory_resets_only_recurrent_policies():
     reset_policy_memory(actor)
     assert actor.get_hidden_state() is None
     reset_policy_memory(lambda o: o)  # a plain callable: no-op
+
+
+def test_canonicalize_tcp_pose_quat_matches_genesis_and_flips_ros_tf2_antipodal():
+    from aegis_gym.envs.reacher_vffe_env import canonicalize_tcp_pose_quat
+
+    genesis_pose = th.tensor([[0.2805, 0.1337, 0.2104, -5e-5, -1.0, -6.6e-4, 3.8e-4]])
+    ros_tf2_pose = th.tensor([[0.2805, 0.1337, 0.2104, 5e-5, 1.0, 6.6e-4, -3.8e-4]])
+    assert th.equal(canonicalize_tcp_pose_quat(genesis_pose), genesis_pose)
+    th.testing.assert_close(canonicalize_tcp_pose_quat(ros_tf2_pose), genesis_pose)
+
+    env, obs = _fake_env("attention_pool", n=1)
+    env._canonicalize_tcp_quat = True
+    obs[Modality.TCP_POSE.value] = ros_tf2_pose
+    actor_obs = env._build_agent_observations(obs)
+    th.testing.assert_close(actor_obs, genesis_pose)
+
+
+def test_per_camera_image_augmenter_alters_features_only_when_active():
+    from pathlib import Path
+
+    import yaml
+
+    from aegis_gym.config.types import DomainRandomizationCfg
+    from aegis_gym.envs.utils.image_aug import PerCameraImageAugmenter
+
+    preset = yaml.safe_load(
+        (
+            Path(__file__).parent.parent
+            / "aegis_gym/config/presets/reacher_vffe_attn_realdr.yaml"
+        ).read_text()
+    )
+    dr_cfg = DomainRandomizationCfg.from_dict(preset["dr"])
+    env, obs = _fake_env("attention_pool", n=4)
+    for m in CAMERA_MODALITIES.values():
+        obs[m.value] = th.full((4, 3, 48, 48), 0.5)
+    env._image_augmenter = PerCameraImageAugmenter(
+        cameras=env._cameras,
+        num_envs=4,
+        image_hw=(48, 48),
+        cfg=dr_cfg.image_aug,
+        device="cpu",
+    )
+    clean_td = env._format_rslrl_observations(
+        env._build_agent_observations(obs)
+    ).clone()
+
+    th.manual_seed(123)
+    env._image_augmenter.resample(th.tensor([0, 2]))
+    aug_td = env._format_rslrl_observations(env._build_agent_observations(obs)).clone()
+    assert th.equal(aug_td["z_scene"][1], clean_td["z_scene"][1])
+    assert th.equal(aug_td["z_tool_left"][3], clean_td["z_tool_left"][3])
+    assert not th.equal(aug_td["z_tool_left"][0], clean_td["z_tool_left"][0])
+    assert not th.equal(aug_td["z_tool_left"][0], aug_td["z_tool_right"][0])
+
+    env._image_augmenter.clear_all()
+    restored_td = env._format_rslrl_observations(env._build_agent_observations(obs))
+    assert th.equal(restored_td["z_tool_left"], clean_td["z_tool_left"])
+
+
+def test_two_tool_realdr_preset_builds_actor():
+    from pathlib import Path
+
+    import yaml
+    from rsl_rl.utils import resolve_callable
+
+    preset = yaml.safe_load(
+        (
+            Path(__file__).parent.parent
+            / "aegis_gym/config/presets/reacher_vffe_attn_2tool_realdr.yaml"
+        ).read_text()
+    )
+    cams = preset["env"]["env_specific_dict"]["camera_encoder"]["cameras"]
+    assert cams == ["tool_left", "tool_right"]
+    env, obs = _fake_env("attention_pool", n=2, cameras=cams)
+    td = env._format_rslrl_observations(env._build_agent_observations(obs))
+    assert set(td.keys()) == {"policy", "critic", "z_tool_left", "z_tool_right"}
+    actor_cfg = dict(preset["rl"]["policy"]["actor"])
+    cls = resolve_callable(actor_cfg.pop("class_name"))
+    actor = cls(td, preset["rl"]["obs_groups"], "actor", 6, **actor_cfg)
+    assert actor(td).shape == (2, 6)
