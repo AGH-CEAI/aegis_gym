@@ -471,3 +471,13 @@ def test_sceneaug_q4_preset_builds_four_query_actor():
     )
     assert "rl" not in eval_dr
     assert DomainRandomizationCfg.from_dict(eval_dr["dr"]).image_aug.glare_prob == 0.80
+
+    q4w = yaml.safe_load(
+        (
+            Path(__file__).parent.parent
+            / "aegis_gym/config/presets/reacher_vffe_attn_sceneaug_q4w.yaml"
+        ).read_text()
+    )
+    q4w_aug = DomainRandomizationCfg.from_dict(q4w["dr"]).image_aug
+    assert q4w_aug.bg_texture_prob == 0.0
+    assert q4w_aug.scene_bg_texture_prob == 0.88

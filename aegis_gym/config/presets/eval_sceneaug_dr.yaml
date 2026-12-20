@@ -25,7 +25,7 @@ dr:
     tool_blur_sigma: 2.5
     downscale_prob: 0.40
     downscale_size: 64
-    bg_texture_prob: 0.70
+    bg_texture_prob: 0.0
     scene_bg_texture_prob: 0.92
     bg_texture_strength: 0.90
     light_gradient_prob: 0.85
