@@ -437,3 +437,37 @@ def test_sceneaug_textures_lighting_glare_and_3d_distractor_clearance():
     assert (dists >= 0.119).all()
     env._hide_distractors()
     assert (b_block.last_pose[:, 2] == -1.0).all()
+
+
+def test_sceneaug_q4_preset_builds_four_query_actor():
+    from pathlib import Path
+
+    import yaml
+    from rsl_rl.utils import resolve_callable
+
+    preset = yaml.safe_load(
+        (
+            Path(__file__).parent.parent
+            / "aegis_gym/config/presets/reacher_vffe_attn_sceneaug_q4.yaml"
+        ).read_text()
+    )
+    cams = preset["env"]["env_specific_dict"]["camera_encoder"]["cameras"]
+    env, obs = _fake_env("attention_pool", n=2, cameras=cams)
+    td = env._format_rslrl_observations(env._build_agent_observations(obs))
+    actor_cfg = dict(preset["rl"]["policy"]["actor"])
+    cls = resolve_callable(actor_cfg.pop("class_name"))
+    actor = cls(td, preset["rl"]["obs_groups"], "actor", 6, **actor_cfg)
+    assert actor.readouts["z_scene"].queries.shape[1] == 4
+    assert actor._readout_dim == 3 * 4 * 128
+    assert actor(td).shape == (2, 6)
+
+    from aegis_gym.config.types import DomainRandomizationCfg
+
+    eval_dr = yaml.safe_load(
+        (
+            Path(__file__).parent.parent
+            / "aegis_gym/config/presets/eval_sceneaug_dr.yaml"
+        ).read_text()
+    )
+    assert "rl" not in eval_dr
+    assert DomainRandomizationCfg.from_dict(eval_dr["dr"]).image_aug.glare_prob == 0.80

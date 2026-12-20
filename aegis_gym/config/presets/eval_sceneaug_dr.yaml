@@ -1,0 +1,63 @@
+# Architecture-agnostic DR evaluation overlay for `eval.py --load-rl-task-id <id> --eval-dr-seed 42`:
+# preserves `rl` and camera subset from the source training task while activating 8 physical 3D distractors
+# and full sceneaug visual perturbations (textures, illumination gradients, cast shadows, temporal jitter, glare).
+env:
+  env_specific_dict:
+    camera_encoder:
+      scene_distractors: True
+
+dr:
+  enabled: True
+  image_aug:
+    enabled: True
+    per_episode_aug: True
+    brightness_jitter: 0.40
+    contrast_jitter: 0.35
+    gaussian_noise_std: 0.03
+    gamma_range: 0.25
+    channel_jitter: 0.25
+    blur_prob: 0.35
+    blur_kernel_size: 7
+    blur_sigma_min: 0.4
+    blur_sigma: 1.1
+    tool_blur_prob: 0.80
+    tool_blur_sigma_min: 0.7
+    tool_blur_sigma: 2.5
+    downscale_prob: 0.40
+    downscale_size: 64
+    bg_texture_prob: 0.70
+    scene_bg_texture_prob: 0.92
+    bg_texture_strength: 0.90
+    light_gradient_prob: 0.85
+    light_gradient_strength: 0.50
+    shadow_band_prob: 0.75
+    shadow_band_strength: 0.55
+    temporal_light_jitter: 0.12
+    glare_prob: 0.80
+    glare_max_spots: 3
+    glare_intensity: 0.90
+    scene_cable_prob: 0.75
+    cutout_random_color: True
+    cutout_count: 3
+    border_cutout_prob: 0.70
+    border_max_px: 8
+    cutout:
+      prob: 0.55
+      min_size: 6
+      max_size: 22
+  pd_gains:
+    enabled: True
+    kp_noise: 0.10
+    kv_noise: 0.10
+  max_speed:
+    enabled: True
+    linear_speed_noise: 0.03
+    angular_speed_noise: 0.03
+  cameras_extrinsics:
+    enabled: True
+    scene_cam:
+      translation_std: 0.002
+      rotation_std_deg: 1.0
+    tool_cams:
+      translation_std: 0.001
+      rotation_std_deg: 0.6
