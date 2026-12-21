@@ -46,6 +46,9 @@ class ActorCfg(BaseCfg):
     activation: str
     obs_normalization: bool
     distribution_cfg: DistributionCfg
+    # The (g)PoE latent bottleneck of the actor (`GPoEActorCfg` of `runners/gpoe_actor.py`), used
+    # by its `class_name` "aegis_gym.runners.gpoe_actor:GPoEMLPModel"; None for the MLP actor.
+    gpoe: dict | None = None
 
 
 @dataclass(slots=True)
