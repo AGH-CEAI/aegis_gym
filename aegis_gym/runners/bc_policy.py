@@ -156,6 +156,18 @@ def build_memory(cfg: MemoryCfg, input_dim: int) -> nn.Module | None:
     return make_memory(name, input_dim=input_dim, residual=cfg.residual, **kwargs)
 
 
+def gaussian_kl_diag(
+    q_mean: th.Tensor, q_log_var: th.Tensor, p_mean: th.Tensor, p_log_var: th.Tensor
+) -> th.Tensor:
+    """KL(q || p) of diagonal Gaussians, summed over the last dim: `[...]`."""
+    return 0.5 * (
+        p_log_var
+        - q_log_var
+        + (q_log_var.exp() + (q_mean - p_mean).square()) / p_log_var.exp()
+        - 1.0
+    ).sum(dim=-1)
+
+
 def camera_modality(index: int) -> str:
     """The multimodal fusion's name of camera `index` (the order of the stacked RGB channels)."""
     return f"camera_{index}"
@@ -994,6 +1006,24 @@ class Policy(nn.Module):
             if hasattr(self, name):
                 setattr(self, name, None)
 
+    def latent_distill_kl(
+        self, teacher_mean: th.Tensor, teacher_log_var: th.Tensor
+    ) -> th.Tensor:
+        """
+        KL(q || p) of the last features' joint q to the teacher's joint p (`[batch, latent_dim]`,
+        diagonal Gaussians), summed over the latent dims, mean over the batch.
+        """
+        out = self.last_fusion
+        if out is None or out.joint is None:
+            raise ValueError("latent_distill_kl needs the multimodal poe / gpoe fusion")
+        mean, log_var = out.joint.mean, out.joint.log_var
+        if mean.shape != teacher_mean.shape:
+            raise ValueError(
+                f"The student's joint latent {tuple(mean.shape)} doesn't match the "
+                f"teacher's {tuple(teacher_mean.shape)}"
+            )
+        return gaussian_kl_diag(mean, log_var, teacher_mean, teacher_log_var).mean()
+
     def expert_kl(self) -> th.Tensor | None:
         """The experts' KL to N(0, I) of the last features, None without experts."""
         if self.last_fusion is None or self.last_fusion.experts is None:
@@ -1286,8 +1316,10 @@ class ExperienceBuffer:
         device: str = "cpu",
         dtype: th.dtype | None = None,
         image_dtype: th.dtype | None = None,
+        teacher_latent_dim: int = 0,
     ):
         self._num_envs = num_envs
+        self._teacher_latent_dim = teacher_latent_dim
         self._max_size = max_size
         self._img_shape = img_shape
         self._state_dim = state_dim
@@ -1321,6 +1353,14 @@ class ExperienceBuffer:
         self._rewards = th.zeros(max_size, num_envs, dtype=dtype, device=device)
         # the robot touching the tee at each step (a label of the contact head)
         self._contacts = th.zeros(max_size, num_envs, dtype=dtype, device=device)
+        # the (g)PoE teacher's joint latent (mean, log variance) at each step (H-gPoE-T)
+        self._teacher_latents = (
+            th.zeros(
+                max_size, num_envs, 2 * teacher_latent_dim, dtype=dtype, device=device
+            )
+            if teacher_latent_dim > 0
+            else None
+        )
 
     def add(
         self,
@@ -1331,8 +1371,11 @@ class ExperienceBuffer:
         episode_starts: th.Tensor | None = None,
         goal_poses: th.Tensor | None = None,
         contacts: th.Tensor | None = None,
+        teacher_latents: th.Tensor | None = None,
     ) -> None:
         """
+        `teacher_latents` [num_envs, 2 * teacher_latent_dim]: the teacher's joint mean and log
+        variance (required with a `teacher_latent_dim`).
         Add experience to buffer; `episode_starts` [num_envs] marks the first steps of episodes,
         `goal_poses` [num_envs, 3] the goals' x, y, yaw (zeros without), `contacts` [num_envs] the
         robot touching the tee (zeros without).
@@ -1351,6 +1394,10 @@ class ExperienceBuffer:
         else:
             self._episode_starts[self._ptr] = episode_starts
         self._contacts[self._ptr] = 0.0 if contacts is None else contacts
+        if self._teacher_latents is not None:
+            if teacher_latents is None:
+                raise ValueError("The buffer stores the teacher latents: pass them")
+            self._teacher_latents[self._ptr] = teacher_latents
         self._executed_actions[self._ptr] = 0.0
         self._rewards[self._ptr] = 0.0
         self._size = min(self._size + 1, self._max_size)
@@ -1375,7 +1422,16 @@ class ExperienceBuffer:
 
                 # Yield a mini-batch of data
                 # flatten, not reshape(-1, D): ambiguous for the empty (D = 0) state
-                yield {
+                teacher = (
+                    {}
+                    if self._teacher_latents is None
+                    else {
+                        "teacher_latents": self._teacher_latents[batch_indices].flatten(
+                            0, 1
+                        )
+                    }
+                )
+                yield teacher | {
                     "rgb_obs": self._decode_images(
                         self._rgb_obs[batch_indices].flatten(0, 1)
                     ),
@@ -1460,6 +1516,7 @@ class ExperienceBuffer:
         action_dim: int,
         dtype: th.dtype,
         image_dtype: th.dtype,
+        teacher_latent_dim: int = 0,
     ) -> int:
         """Memory of the buffer tensors allocated in `__init__`."""
         steps = max_size * num_envs
@@ -1467,9 +1524,9 @@ class ExperienceBuffer:
             math.prod(img_shape) * th.empty(0, dtype=image_dtype).element_size()
         )
         # the state, object pose, goal x / y / yaw, label, executed action, reward, contact
-        other_bytes = (state_dim + 7 + 3 + 2 * action_dim + 2) * th.empty(
-            0, dtype=dtype
-        ).element_size()
+        other_bytes = (
+            state_dim + 7 + 3 + 2 * action_dim + 2 + 2 * teacher_latent_dim
+        ) * th.empty(0, dtype=dtype).element_size()
         episode_start_bytes = 1
         return steps * (image_bytes + other_bytes + episode_start_bytes)
 
@@ -1484,6 +1541,8 @@ class ExperienceBuffer:
         self._executed_actions.zero_()
         self._rewards.zero_()
         self._contacts.zero_()
+        if self._teacher_latents is not None:
+            self._teacher_latents.zero_()
         self._ptr = 0
         self._size = 0
 

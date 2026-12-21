@@ -161,6 +161,10 @@ class PolicyBCCfg(BaseCfg):
     # (episode starts excluded), weighted into the BC loss (0: logged only) - against chattering actions;
     # needs a memory (identity included) for the steps in time order
     action_rate_loss_weight: float = 0.0
+    # H-gPoE-T: KL(student joint || teacher joint) of the multimodal (poe / gpoe) latent to the latent of a
+    # (g)PoE teacher (`runners/gpoe_actor.py`, the same `latent_dim`), weighted into the loss (0: off);
+    # without a memory (the shuffled steps)
+    latent_distill_weight: float = 0.0
     multimodal: MultimodalCfg = field(default_factory=MultimodalCfg)
 
 

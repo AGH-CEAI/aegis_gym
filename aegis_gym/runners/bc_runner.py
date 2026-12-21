@@ -43,6 +43,9 @@ from .writer_cfg import resolve_log_writer_cfg
 class BehaviorCloningRunner(BasePolicyRunner):
     """Multi-task behavior cloning with action prediction and object pose estimation"""
 
+    # the teacher latent dim distilled into the student (H-gPoE-T), 0: off
+    _latent_distill_dim: int = 0
+
     def __init__(
         self,
         env: BaseEnv,
@@ -166,6 +169,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
             state_obs_dims=state_obs_dims,
         )
 
+        self._latent_distill_dim = self._resolve_latent_distill()
+
         # Initialize optimizer
         self._optimizer = th.optim.Adam(
             self._policy.parameters(), lr=self.cfg_train.learning_rate
@@ -186,9 +191,42 @@ class BehaviorCloningRunner(BasePolicyRunner):
             "action_dim": action_dim,
             "dtype": self._policy.dtype,
             "image_dtype": _IMAGE_BUFFER_DTYPES[self.cfg_train.image_buffer_dtype],
+            "teacher_latent_dim": self._latent_distill_dim,
         }
         self._check_buffer_fits(ExperienceBuffer.estimate_bytes(**buffer_args))
         self._buffer = ExperienceBuffer(device=str(self.device), **buffer_args)
+
+    def _resolve_latent_distill(self) -> int:
+        """
+        The teacher latent dim distilled into the student (H-gPoE-T), 0 when off or without a
+        teacher (e.g. an evaluation).
+        """
+        if self.cfg_train.policy.latent_distill_weight <= 0.0 or self._teacher is None:
+            return 0
+        teacher_cfg = getattr(self._teacher, "gpoe_cfg", None)
+        if teacher_cfg is None or not hasattr(self._teacher, "latent_distribution"):
+            raise ValueError(
+                "latent_distill_weight needs a (g)PoE teacher (aegis_gym.runners.gpoe_actor:"
+                f"GPoEMLPModel), got {type(self._teacher).__name__}"
+            )
+        multimodal = self.cfg_train.policy.multimodal
+        if multimodal.fusion not in ("poe", "gpoe"):
+            raise ValueError(
+                f"latent_distill_weight needs the multimodal poe / gpoe fusion, got {multimodal.fusion!r}"
+            )
+        if self._policy.has_memory:
+            raise ValueError("latent_distill_weight is supported without a memory only")
+        if multimodal.latent_dim != teacher_cfg.latent_dim:
+            raise ValueError(
+                f"The student's multimodal.latent_dim {multimodal.latent_dim} must equal the "
+                f"teacher's gpoe latent_dim {teacher_cfg.latent_dim}"
+            )
+        logger = get_logger("BCRunner")
+        logger.info(
+            f"H-gPoE-T: the teacher latent ({teacher_cfg.latent_dim} dims) distilled with "
+            f"weight {self.cfg_train.policy.latent_distill_weight}"
+        )
+        return teacher_cfg.latent_dim
 
     def _check_update_fits(self) -> None:
         """
@@ -261,6 +299,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
             expert_kl = self._policy.expert_kl()
             if expert_kl is not None:
                 loss = loss + expert_kl
+            if self._latent_distill_dim:
+                teacher = zeros(self._latent_distill_dim)
+                loss = loss + self._policy.latent_distill_kl(teacher, teacher)
             if self._policy.has_memory:
                 loss = loss + sum(
                     world_model.values(), th.tensor(0.0, device=self.device)
@@ -352,6 +393,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
             total_expert_kl_loss = th.tensor(0.0, device=self.device)
             total_world_model_loss = th.tensor(0.0, device=self.device)
             total_action_rate_loss = th.tensor(0.0, device=self.device)
+            total_latent_distill_kl = th.tensor(0.0, device=self.device)
             total_action_rate = 0.0
             world_model_sums: dict[str, float] = {}
             fusion_sums: dict[str, float] = {}
@@ -460,6 +502,19 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     for name, value in self._policy.fusion_stats().items():
                         fusion_sums[name] = fusion_sums.get(name, 0.0) + value
 
+                latent_distill_loss = th.tensor(0.0, device=self.device)
+                if self._latent_distill_dim:
+                    teacher_mean, teacher_log_var = batch["teacher_latents"].chunk(
+                        2, dim=-1
+                    )
+                    latent_distill_kl = self._policy.latent_distill_kl(
+                        teacher_mean, teacher_log_var
+                    )
+                    latent_distill_loss = (
+                        self.cfg_train.policy.latent_distill_weight * latent_distill_kl
+                    )
+                    total_latent_distill_kl += latent_distill_kl.detach()
+
                 # Compute pose estimation loss (position + orientation)
                 pose_loss = th.tensor(0.0, device=self.device)
                 for pred_pose in pred_poses:
@@ -507,6 +562,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     + world_model_loss
                     + expert_pose_loss
                     + action_rate_loss
+                    + latent_distill_loss
                 )
 
                 # Backward pass
@@ -563,6 +619,11 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
             if self._policy.has_memory:
                 bc_stats["action_rate"] = total_action_rate / num_batches
+
+            if self._latent_distill_dim:
+                bc_stats["latent_distill_kl"] = (
+                    total_latent_distill_kl.item() / num_batches
+                )
 
             if self._policy.multimodal is not None and fusion_sums:
                 bc_stats["expert_kl"] = total_expert_kl.item() / num_batches
@@ -818,6 +879,11 @@ class BehaviorCloningRunner(BasePolicyRunner):
                         contacts=(
                             self.env.get_state_obs(["tee_contact"])[:, 0]
                             if getattr(self._policy, "contact_head", None) is not None
+                            else None
+                        ),
+                        teacher_latents=(
+                            th.cat(self._teacher.latent_distribution(obs), dim=-1)
+                            if self._latent_distill_dim
                             else None
                         ),
                     )

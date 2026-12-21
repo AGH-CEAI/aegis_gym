@@ -158,6 +158,9 @@ policy:
   # the student's action change step to step within the memory chunks, weighted into the loss (0: logged
   # only); needs a memory (identity included)
   action_rate_loss_weight: 0.0
+  # H-gPoE-T: KL(student joint || teacher joint) to the latent of a (g)PoE teacher (same latent_dim),
+  # weighted into the loss (0: off); multimodal poe / gpoe without a memory
+  latent_distill_weight: 0.0
   # the enc_mem_dec multimodal fusion in place of the vision encoder + fusion + concatenated state_obs:
   # an encoder per camera and per state_obs entry, then "concat", "poe" or "gpoe"; "none": the path above
   multimodal:
