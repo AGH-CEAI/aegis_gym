@@ -156,6 +156,7 @@ class ReacherVffeEnv(ReacherEnv):
         th.float32
     )  # dtype of the feature maps in the observations (and the rollout storage)
     _canonicalize_tcp_quat: bool = False
+    _clean_maps: bool = False
     _image_augmenter: PerCameraImageAugmenter | None = None
     _enable_scene_distractors: bool = False
 
