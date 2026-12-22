@@ -66,6 +66,7 @@ class LaunchArgs:
     eval_dr_seed: int | None = None
     eval_camera_blackout: str | None = None
     eval_blackout_fill: str | None = None
+    eval_blackout_segment: str | None = None
     eval_tag: str | None = None
     eval_tee_color: str | None = None
 
@@ -311,7 +312,16 @@ def parse_arguments(
     p.add_argument(
         "--eval-blackout-fill",
         default=None,
-        help="With `--eval-camera-blackout`: black, color (a solid colour per episode; default) or noise.",
+        help="With `--eval-camera-blackout`: black, color (a solid colour per episode; default), noise, exposure or mixed.",
+    )
+    p.add_argument(
+        "--eval-blackout-segment",
+        default=None,
+        help=(
+            "With `--eval-camera-blackout`: a transient blackout instead of the whole episode, "
+            "`MIN_START_S,MAX_START_S,MIN_LEN_S,MAX_LEN_S` [s] drawn per episode (e.g. `1,6,1,4`); "
+            "reported as `..._blackout_<camera>_seg<min_start>-<max_start>s<min_len>-<max_len>s`."
+        ),
     )
     p.add_argument(
         "--eval-tee-color",
@@ -388,6 +398,7 @@ def parse_arguments(
         eval_dr_seed=args.eval_dr_seed,
         eval_camera_blackout=args.eval_camera_blackout,
         eval_blackout_fill=args.eval_blackout_fill,
+        eval_blackout_segment=args.eval_blackout_segment,
         eval_tag=args.eval_tag,
         eval_tee_color=args.eval_tee_color,
     )

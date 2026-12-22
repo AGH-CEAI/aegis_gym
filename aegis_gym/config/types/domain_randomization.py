@@ -21,12 +21,15 @@ class CutoutCfg(BaseCfg):
 class CameraDropoutCfg(BaseCfg):
     # per camera and episode; the policy is not told (a useless image to recognise, not a missing input)
     prob: float = 0.0
-    # the dropped steps: from a start in [0, max_start_steps] for min_steps..max_steps; max_steps 0: the episode
+    # the dropped steps: from a start in [min_start_steps, max_start_steps] for min_steps..max_steps; max_steps 0:
+    # to the end of the episode
+    min_start_steps: int = 0
     max_start_steps: int = 0
     min_steps: int = 0
     max_steps: int = 0
     # black, color (a random solid colour per camera), noise (uniform, new per frame), freeze (the last image
-    # before the drop, as a stalled stream)
+    # before the drop, as a stalled stream), exposure (the image strongly under- or overexposed and tinted, constant
+    # over the drop), mixed (black, color or noise, drawn per camera and episode), mixed_freeze (mixed or freeze)
     fill: str = "black"
     # the cameras that may drop (`CameraName` values, e.g. "cam_scene"); empty: all
     cameras: list[str] = field(default_factory=list)

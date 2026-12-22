@@ -213,6 +213,19 @@ def test_a_drop_segment_starts_and_ends_on_its_steps():
     assert seen == [True, True, True, False, False]
 
 
+def test_a_drop_segment_starts_no_earlier_than_its_min_start():
+    wrapper = _dropout_wrapper(
+        min_start_steps=2, max_start_steps=2, min_steps=2, max_steps=2
+    )
+    key = IMAGE_MODALITIES[0].value
+    seen = []
+    for _ in range(6):
+        seen.append(bool((wrapper._augment(_images())[key] == 0.0).all()))
+        _steps(wrapper, 1)
+
+    assert seen == [False, False, True, True, False, False]
+
+
 def test_a_new_episode_restarts_the_drop_clock():
     wrapper = _dropout_wrapper(max_start_steps=0, min_steps=2, max_steps=2)
     key = IMAGE_MODALITIES[0].value
@@ -249,6 +262,54 @@ def test_freeze_repeats_the_last_image_before_the_drop():
 
     assert th.allclose(frames[1], th.full_like(frames[1], 0.2))
     assert th.allclose(frames[2], frames[1]) and th.allclose(frames[3], frames[1])
+
+
+def test_mixed_fill_draws_each_kind_and_keeps_it_over_the_drop():
+    wrapper = _dropout_wrapper(fill="mixed")
+    key = IMAGE_MODALITIES[0].value
+
+    first, second = (wrapper._augment(_images())[key].flatten(2) for _ in range(2))
+
+    flat = (first == first[..., :1]).all(dim=-1).all(dim=-1)
+    black = (first == 0.0).all(dim=-1).all(dim=-1)
+    assert black.any() and (flat & ~black).any() and (~flat).any()
+    assert th.equal(first[flat], second[flat])
+    assert not th.equal(first[~flat], second[~flat])
+
+
+def test_mixed_freeze_repeats_the_last_image_only_for_the_frozen_envs():
+    wrapper = _dropout_wrapper(
+        min_start_steps=1,
+        max_start_steps=1,
+        min_steps=2,
+        max_steps=2,
+        fill="mixed_freeze",
+    )
+    key = IMAGE_MODALITIES[0].value
+    frames = []
+    for value in (0.2, 0.4, 0.6, 0.8):
+        frames.append(wrapper._augment(_images(value))[key].clone())
+        _steps(wrapper, 1)
+
+    frozen = wrapper._aug_profile["dropout_kind"][:, 0] == 3
+    assert frozen.any() and not frozen.all()
+    assert th.allclose(frames[1][frozen], frames[0][frozen])
+    assert th.allclose(frames[2][frozen], frames[0][frozen])
+    changed = (frames[1] - frames[0]).abs().flatten(1).max(dim=1).values > 1e-6
+    assert changed[~frozen].all()
+    assert (frames[0] == 0.2).all() and (frames[3] == 0.8).all()
+
+
+def test_exposure_fill_scales_the_image_out_of_its_usual_range():
+    wrapper = _dropout_wrapper(fill="exposure")
+    key = IMAGE_MODALITIES[0].value
+
+    out = wrapper._augment(_images(0.5))[key]
+
+    brightness = out.mean(dim=(1, 2, 3))
+    assert ((brightness < 0.25) | (brightness > 0.75)).all()
+    assert (brightness < 0.25).any() and (brightness > 0.75).any()
+    assert out.min() >= 0.0 and out.max() <= 1.0
 
 
 def test_unknown_dropout_fill_is_rejected():
