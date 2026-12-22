@@ -33,7 +33,12 @@ NUM_PAIRS = 20000
 
 
 def _stats(clean: th.Tensor, aug: th.Tensor, gen: th.Generator) -> dict[str, float]:
-    """``clean`` (N, d), ``aug`` (K, N, d)."""
+    """``clean`` (N, d), ``aug`` (K, N, d), on the CPU (Genesis makes CUDA the default device)."""
+    with th.device("cpu"):
+        return _stats_cpu(clean, aug, gen)
+
+
+def _stats_cpu(clean: th.Tensor, aug: th.Tensor, gen: th.Generator) -> dict[str, float]:
     n = clean.shape[0]
     shift = (aug - clean.unsqueeze(0)).norm(dim=-1)
     cos = th.nn.functional.cosine_similarity(aug, clean.unsqueeze(0), dim=-1)
@@ -129,7 +134,7 @@ def main() -> None:
                     augmented[k].append(th.stack(v))
             env.step(action)
 
-    gen = th.Generator().manual_seed(0)
+    gen = th.Generator(device="cpu").manual_seed(0)
     results = {}
     for k, vals in clean.items():
         c = th.cat(vals)
