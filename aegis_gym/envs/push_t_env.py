@@ -150,6 +150,11 @@ class PushTEnv(BaseEnv):
         self.tee_contact_dwell_steps = env_dict["tee_contact_dwell_steps"]
         self.tee_contact_gap_steps = env_dict["tee_contact_gap_steps"]
         self.tee_contact_gap_m = env_dict["tee_contact_gap_m"]
+        self.tee_obs_mask_prob = env_dict["tee_obs_mask_prob"]
+        self.tee_obs_mask_start_s = list(env_dict["tee_obs_mask_start_s"])
+        self.tee_obs_mask_len_s = list(env_dict["tee_obs_mask_len_s"])
+        self.tee_obs_mask_near_m = env_dict["tee_obs_mask_near_m"]
+        self.observe_tee_age = self.tee_obs_mask_prob > 0.0
 
         self.success_thresh = env_dict["success_intersection_thresh"]
         self.pose_dist_scale = env_dict["pose_dist_scale"]
@@ -237,6 +242,15 @@ class PushTEnv(BaseEnv):
             # used by the contact rewards and metrics, 0: the raw contact
             "tee_contact_gap_steps": 0,
             "tee_contact_gap_m": 0.015,
+            # transient loss of the tee observation (the scene camera's short dropouts): with this probability per
+            # episode, one window starting `tee_obs_mask_start_s` [s] after the reset and lasting `tee_obs_mask_len_s`
+            # [s] in which the actor gets the last seen tee pose and its age [s] (an extra observation, appended last
+            # while the option is on); within `tee_obs_mask_near_m` of the tee footprint the pose stays current (the
+            # tool cameras see the tee); the critic always gets the true pose; 0: off, the observations unchanged
+            "tee_obs_mask_prob": 0.0,
+            "tee_obs_mask_start_s": [1.0, 6.0],
+            "tee_obs_mask_len_s": [1.0, 4.0],
+            "tee_obs_mask_near_m": 0.07,
             # the `action_l2` weight over the TCP distance to the tee footprint [m]: 1 up to `near`, linearly 0 at `far`;
             # `far` None: the whole workspace (a global control cost)
             "action_l2_near_m": 0.05,
@@ -565,6 +579,15 @@ class PushTEnv(BaseEnv):
         self.tee_contact_since_raw = th.zeros_like(self.pose_dist)
         self.tee_contact_segment = th.zeros_like(self.pose_dist)
         self.tee_contact_dwell_penalty = th.zeros_like(self.pose_dist)
+        # the transient tee observation mask: [start, end) episode steps (inf: none), the last seen tee pose
+        self.tee_obs_mask_start = th.full_like(self.pose_dist, float("inf"))
+        self.tee_obs_mask_end = th.full_like(self.pose_dist, float("inf"))
+        self.tee_obs_masked = th.zeros_like(self.success_buf)
+        self.tee_seen_centroid = th.zeros(
+            self.num_envs, 2, device=self.device, dtype=th.float32
+        )
+        self.tee_seen_yaw = th.zeros_like(self.pose_dist)
+        self.tee_seen_step = th.zeros_like(self.pose_dist)
 
         self.extras = {}
         self.extras["observations"] = {}
@@ -589,6 +612,8 @@ class PushTEnv(BaseEnv):
             return
         episode_steps = self.episode_length_buf[envs_idx].clamp(min=1)
         self.episode_length_buf[envs_idx] = 0
+        if self.observe_tee_age:
+            self._sample_tee_obs_masks(envs_idx)
 
         randomize_domain = self._is_domain_randomized() and seeds is None
         if self.goal_rand_enabled:
@@ -911,12 +936,31 @@ class PushTEnv(BaseEnv):
         obj_pose = obs[Modality.OBJECT_POSE]
         tee_yaw = quat_to_z_euler(obj_pose[:, 3:])
         tee_centroid = obj_pose[:, :2] + self._rotate_xy(self._tee_centroid, tee_yaw)
+        extra = [self._observe_reference_offset()] if self.observe_reference else []
+        if self.observe_force:
+            extra.append(self._observe_contact_force())
+        critic_obs = self._planar_obs(tcp_xy, tee_centroid, tee_yaw, extra)
+        if not self.observe_tee_age:
+            self.extras["observations"]["critic"] = critic_obs
+            return critic_obs
+        seen_centroid, seen_yaw, age = self._update_tee_obs_mask(tee_centroid, tee_yaw)
+        actor_obs = self._planar_obs(tcp_xy, seen_centroid, seen_yaw, extra)
+        # the age appended last to both (the critic's is the same: it knows the pose is stale)
+        self.extras["observations"]["critic"] = th.cat([critic_obs, age], dim=-1)
+        return th.cat([actor_obs, age], dim=-1)
+
+    def _planar_obs(
+        self,
+        tcp_xy: th.Tensor,
+        tee_centroid: th.Tensor,
+        tee_yaw: th.Tensor,
+        extra: list[th.Tensor],
+    ) -> th.Tensor:
         goal_yaw = self.goal_yaw
         goal_centroid = self.goal_pose[:, :2] + self._rotate_xy(
             self._tee_centroid, goal_yaw
         )
         yaw_err = tee_yaw - goal_yaw
-
         obs_components = [
             tcp_xy,  # absolute TCP position, w.r.t. the workspace limits
             tee_centroid - tcp_xy,  # TCP-to-tee position difference
@@ -925,14 +969,48 @@ class PushTEnv(BaseEnv):
             th.stack(
                 [th.sin(tee_yaw), th.cos(tee_yaw)], dim=-1
             ),  # tee-yaw in world frame
+            *extra,
         ]
-        if self.observe_reference:
-            obs_components.append(self._observe_reference_offset())
-        if self.observe_force:
-            obs_components.append(self._observe_contact_force())
-        obs_tensor = th.cat(obs_components, dim=-1)
-        self.extras["observations"]["critic"] = obs_tensor
-        return obs_tensor
+        return th.cat(obs_components, dim=-1)
+
+    def _sample_tee_obs_masks(self, envs_idx: th.Tensor) -> None:
+        """One mask window per episode of the `envs_idx` with `tee_obs_mask_prob` (else none)."""
+        n = len(envs_idx)
+        u = th.rand(n, 3, device=self.device)
+        start_s = self.tee_obs_mask_start_s[0] + u[:, 0] * (
+            self.tee_obs_mask_start_s[1] - self.tee_obs_mask_start_s[0]
+        )
+        len_s = self.tee_obs_mask_len_s[0] + u[:, 1] * (
+            self.tee_obs_mask_len_s[1] - self.tee_obs_mask_len_s[0]
+        )
+        active = u[:, 2] < self.tee_obs_mask_prob
+        start = th.round(start_s / self.policy_dt)
+        inf = th.full_like(start, float("inf"))
+        self.tee_obs_mask_start[envs_idx] = th.where(active, start, inf)
+        self.tee_obs_mask_end[envs_idx] = th.where(
+            active, start + th.round(len_s / self.policy_dt), inf
+        )
+        self.tee_seen_step[envs_idx] = 0.0
+
+    def _update_tee_obs_mask(
+        self, tee_centroid: th.Tensor, tee_yaw: th.Tensor
+    ) -> tuple[th.Tensor, th.Tensor, th.Tensor]:
+        """
+        The tee pose the actor sees: the true one, or the last seen one inside a mask window (unless the TCP is
+        within `tee_obs_mask_near_m` of the footprint); returns (centroid [N, 2], yaw [N], age [N, 1] in s).
+        """
+        t = self.episode_length_buf
+        near = self._tcp_to_tee_footprint_distance() < self.tee_obs_mask_near_m
+        masked = (t >= self.tee_obs_mask_start) & (t < self.tee_obs_mask_end) & ~near
+        visible = ~masked
+        self.tee_obs_masked = masked
+        self.tee_seen_centroid = th.where(
+            visible.unsqueeze(-1), tee_centroid, self.tee_seen_centroid
+        )
+        self.tee_seen_yaw = th.where(visible, tee_yaw, self.tee_seen_yaw)
+        self.tee_seen_step = th.where(visible, t, self.tee_seen_step)
+        age = ((t - self.tee_seen_step) * self.policy_dt).unsqueeze(-1)
+        return self.tee_seen_centroid, self.tee_seen_yaw, age
 
     def _tee_to_goal_pose_distance(self) -> th.Tensor:
         """
