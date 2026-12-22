@@ -228,6 +228,7 @@ def test_collection_carries_the_student_memory_and_stores_the_episode_starts():
     runner._num_steps_per_env = 3
     runner._use_teacher_mixing = False
     runner._clip_teacher_actions = False
+    runner._action_squash, runner._action_squash_beta = "clip", 5.0
     runner._state_obs = ["tcp_pose"]
     runner._teacher = lambda obs: th.zeros(env.num_envs, 2)
     runner._policy = student

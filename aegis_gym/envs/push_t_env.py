@@ -7,6 +7,7 @@ import torch as th
 import trimesh
 from tensordict import TensorDict
 
+from aegis_gym.aux.action_squash import ACTION_SQUASH_MODES, squash_actions
 from aegis_gym.aux.geom import (
     check_points_in_polygon,
     planar_pose,
@@ -130,6 +131,12 @@ class PushTEnv(BaseEnv):
         self.tee_contact_productive = env_dict["tee_contact_productive"]
         self.action_l2_near_m = env_dict["action_l2_near_m"]
         self.action_l2_far_m = env_dict["action_l2_far_m"]
+        self.action_squash = env_dict["action_squash"]
+        self.action_squash_beta = float(env_dict["action_squash_beta"])
+        if self.action_squash not in ACTION_SQUASH_MODES:
+            raise ValueError(
+                f"Unknown action_squash `{self.action_squash}`; use one of {ACTION_SQUASH_MODES}."
+            )
         self.track_tee_contact = env_dict["log_tee_contact"] or any(
             self.reward_scales.get(name, 0.0) != 0.0
             for name in (
@@ -234,6 +241,10 @@ class PushTEnv(BaseEnv):
             # `far` None: the whole workspace (a global control cost)
             "action_l2_near_m": 0.05,
             "action_l2_far_m": 0.10,
+            # the policy's raw actions to the executed [-1, 1] ones: "clip", or "softclip" (smooth, softplus knees of
+            # sharpness `action_squash_beta`); with "softclip" the BC students regress the teacher's raw actions
+            "action_squash": "clip",
+            "action_squash_beta": 5.0,
             # `tee_contact` paid only in the steps that bring the tee closer to the goal
             "tee_contact_productive": False,
             # the episodes' contact share and breaks in the episode metrics, also without the contact rewards
@@ -713,7 +724,9 @@ class PushTEnv(BaseEnv):
     def _step(self, actions: th.Tensor) -> StepReturn:
         self.episode_length_buf += 1
 
-        actions = th.clamp(actions, min=-1.0, max=1.0)
+        actions = squash_actions(
+            actions, mode=self.action_squash, beta=self.action_squash_beta
+        )
         self.actions = actions
         if self.control == "admittance":
             tcp_delta = self._planar_action_to_tcp_delta(actions)

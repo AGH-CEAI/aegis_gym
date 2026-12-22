@@ -59,3 +59,5 @@ policy:
   reset_last_layer_weights: {"interval": 0, "part": "both"}
   # Stop the gradient at the actor inputs, so the actor does not shape their representation.
   detach_actor_grad: False
+  # PPO loss + kl_prior_coef * mean(mu^2 / 2) of the raw action mean (the mean part of KL(pi || N(0, 1))); 0: off
+  kl_prior_coef: 0.0

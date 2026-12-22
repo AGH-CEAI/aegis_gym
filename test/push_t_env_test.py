@@ -36,6 +36,7 @@ def _stepping_env(success: list[bool], off_table: list[bool]) -> PushTEnv:
     env.terminate_on_success = True
     env.reward_functions, env.reward_scales, env.episode_sums = {}, {}, {}
     env.track_tee_contact = False
+    env.action_squash, env.action_squash_beta = "clip", 5.0
     env.extras = {"observations": {}}
     env.manipulator = SimpleNamespace(ctrl_apply_vel_action=lambda *a, **kw: None)
     env._planar_action_to_tcp_twist = lambda actions: actions

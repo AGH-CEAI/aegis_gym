@@ -11,6 +11,7 @@ from aegis_gym.config.types import ExpConfig
 from aegis_gym.envs import BaseEnv
 
 from .base_runner import BasePolicyRunner
+from .kl_prior import ActionMeanPrior
 from .training_logger import TrainingLogger
 from .writer_cfg import resolve_log_writer_cfg
 
@@ -25,6 +26,7 @@ class OnPolicyRunner(BasePolicyRunner):
         rsl_rl_cfg.update(cfg.logger_cfg.as_dict())
         rsl_rl_cfg["logger"] = resolve_log_writer_cfg(cfg.logger_cfg)
         rsl_rl_cfg.update(rsl_rl_cfg.pop("policy"))
+        kl_prior_coef = float(rsl_rl_cfg.pop("kl_prior_coef", 0.0))
         # the MLP actor takes no `gpoe` argument
         if rsl_rl_cfg["actor"].get("gpoe") is None:
             rsl_rl_cfg["actor"].pop("gpoe", None)
@@ -35,6 +37,10 @@ class OnPolicyRunner(BasePolicyRunner):
             log_dir=str(log_dir),
             device=str(cfg.get_device()),
         )
+
+        self._action_prior = None
+        if kl_prior_coef > 0.0:
+            self._action_prior = self._attach_action_prior(kl_prior_coef)
 
         if cfg.rl_cfg.policy.detach_actor_grad:
             self.runner.alg.get_policy().mlp.register_forward_pre_hook(_detach_inputs)
@@ -56,6 +62,27 @@ class OnPolicyRunner(BasePolicyRunner):
             reset_last_layer=self._reset_last_layer_weights,
             reset_last_layer_interval=reset_cfg.get("interval", 0),
         )
+
+    def _attach_action_prior(self, coef: float) -> ActionMeanPrior:
+        alg = self.runner.alg
+        actor = alg.get_policy()
+        distribution = getattr(actor, "distribution", None)
+        # the MLP output is the action mean only for the Gaussian with a learned, state-independent std
+        if type(distribution).__name__ != "GaussianDistribution":
+            raise ValueError(
+                f"kl_prior_coef needs the GaussianDistribution actor, got {type(distribution).__name__}."
+            )
+        prior = ActionMeanPrior(actor.mlp, coef)
+        update = alg.update
+
+        def update_with_prior_log() -> dict[str, float]:
+            losses = update()
+            losses["kl_prior"] = prior.pop_mean_term()
+            return losses
+
+        alg.update = update_with_prior_log
+        logger.info(f"PPO loss + {coef} * mean(mu^2 / 2) of the raw action mean")
+        return prior
 
     def learn(
         self, num_learning_iterations: int, init_at_random_ep_len: bool = False

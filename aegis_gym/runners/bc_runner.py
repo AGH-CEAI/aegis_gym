@@ -13,6 +13,7 @@ import torchvision.utils as vutils
 from rsl_rl.utils.logger import Logger
 from torch import nn
 
+from aegis_gym.aux.action_squash import squash_actions
 from aegis_gym.aux.logging import get_logger
 from aegis_gym.config import ConfigManager
 from aegis_gym.config.types import (
@@ -85,10 +86,21 @@ class BehaviorCloningRunner(BasePolicyRunner):
         print("\n=== POLICY ===")
         print(self._policy)
 
+    def _executed(self, actions: th.Tensor) -> th.Tensor:
+        """The actions as the env executes them (its `action_squash`)."""
+        return squash_actions(
+            actions, mode=self._action_squash, beta=self._action_squash_beta
+        )
+
     def _extract_config(self) -> None:
         self._num_steps_per_env = self.cfg_train.num_steps_per_env
         self._use_teacher_mixing = self.cfg_train.use_teacher_mixing
         self._clip_teacher_actions = self.cfg_train.clip_teacher_actions
+        # how the env squashes the executed actions; with "softclip" the labels are the teacher's raw
+        # actions (the student regresses u, the env squashes what it executes)
+        base_env = getattr(self.env, "unwrapped", self.env)
+        self._action_squash = getattr(base_env, "action_squash", "clip")
+        self._action_squash_beta = getattr(base_env, "action_squash_beta", 5.0)
         self._state_obs = self.cfg_train.policy.state_obs
         self._memory_cfg = self.cfg_train.policy.memory
         self._memory_state: MemoryState | None = None
@@ -855,7 +867,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
                     teacher_action = self._teacher(obs).detach()
                     label = teacher_action
-                    if self._clip_teacher_actions:
+                    if self._clip_teacher_actions and self._action_squash == "clip":
                         label = teacher_action.clamp(-1.0, 1.0)
 
                     state = self.env.get_state_obs(self._state_obs)
@@ -916,23 +928,23 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     ).item()
                     # what the env executes of both: comparable with and without the clipping
                     sums["action_error_executed"] += F.mse_loss(
-                        student_action.clamp(-1.0, 1.0),
-                        teacher_action.clamp(-1.0, 1.0),
+                        self._executed(student_action),
+                        self._executed(teacher_action),
                     ).item()
-                    # the env clamps the actions to [-1, 1]
+                    # the env squashes the actions to [-1, 1]
                     sums["student_norm"] += (
-                        student_action.clamp(-1.0, 1.0).norm(dim=-1).mean().item()
+                        self._executed(student_action).norm(dim=-1).mean().item()
                     )
                     sums["teacher_norm"] += (
-                        teacher_action.clamp(-1.0, 1.0).norm(dim=-1).mean().item()
+                        self._executed(teacher_action).norm(dim=-1).mean().item()
                     )
                     sums["teacher_saturation"] += (
                         (teacher_action.abs() > 1.0).float().mean().item()
                     )
 
                     next_obs, reward, done, extras = self.env.step(action)
-                    # the env clamps the actions to [-1, 1]
-                    self._buffer.set_last_transition(action.clamp(-1.0, 1.0), reward)
+                    # the env squashes the actions to [-1, 1]
+                    self._buffer.set_last_transition(self._executed(action), reward)
                     self.logger.process_env_step(
                         rewards=reward, dones=done, extras=extras
                     )

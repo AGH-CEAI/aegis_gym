@@ -6,6 +6,7 @@ import pytest
 import torch as th
 
 import aegis_gym.config  # noqa: F401
+from aegis_gym.aux.action_squash import softclip
 from aegis_gym.runners.bc_policy import ExperienceBuffer
 from aegis_gym.runners.bc_runner import (
     BehaviorCloningRunner,
@@ -71,6 +72,7 @@ class _FixedStudent:
 def _collecting_runner(
     teacher_mixing: bool,
     clip: bool = False,
+    squash: str = "clip",
     stored: list | None = None,
     transitions: list | None = None,
 ) -> BehaviorCloningRunner:
@@ -80,6 +82,8 @@ def _collecting_runner(
     runner._num_steps_per_env = 3
     runner._use_teacher_mixing = teacher_mixing
     runner._clip_teacher_actions = clip
+    runner._action_squash = squash
+    runner._action_squash_beta = 5.0
     runner._state_obs = ["tcp_pose"]
     # env 0: the student is close to the teacher, env 1: far (the teacher takes over)
     teacher_actions = th.tensor([[0.5, 0.0], [2.0, 0.0]])
@@ -120,6 +124,23 @@ def test_clipped_labels_are_the_executed_teacher_actions():
     # the raw error stays comparable with the unclipped runs, the executed one: (0 + 1) / 4
     assert stats["action_error_onpolicy"] == pytest.approx(1.0)
     assert stats["action_error_onpolicy_executed"] == pytest.approx(0.25)
+
+
+def test_softclip_env_keeps_the_raw_teacher_labels():
+    stored, transitions = [], []
+    _collecting_runner(
+        teacher_mixing=False,
+        clip=True,
+        squash="softclip",
+        stored=stored,
+        transitions=transitions,
+    )._collect_with_rl_teacher()
+
+    _rgb, _state, _pose, labels = stored[0]
+    # the student regresses the teacher's raw u, the env squashes what is executed
+    assert labels.tolist() == [[0.5, 0.0], [2.0, 0.0]]
+    executed, _reward = transitions[0]
+    assert executed[0, 0].item() == pytest.approx(softclip(th.tensor(0.5), 5.0).item())
 
 
 @pytest.mark.parametrize("image_dtype", [th.float32, th.uint8])

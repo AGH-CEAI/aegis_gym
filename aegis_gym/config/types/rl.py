@@ -65,6 +65,9 @@ class PolicyCfg(BaseCfg):
     critic: CriticCfg
     reset_last_layer_weights: dict
     detach_actor_grad: bool
+    # the PPO loss + kl_prior_coef * mean(mu^2 / 2): the mean part of KL(pi || N(0, 1)) of the actor's
+    # raw (pre-squash) action mean, a pull back from the saturation; 0: off
+    kl_prior_coef: float = 0.0
 
 
 @dataclass(slots=True)
