@@ -53,7 +53,27 @@ DEFAULT_CAMERA_ENCODER = {
     "precision": "fp16",
     "canonicalize_tcp_quat": True,
     "scene_distractors": False,
+    # also emit the un-augmented feature maps as groups ``zc_<camera>`` (for the consistency loss, see
+    # ``clean_consistency_pairs``); the policy still acts on the augmented ``z_<camera>``
+    "clean_maps": False,
 }
+
+
+def clean_consistency_pairs(env, obs=None, actions=None):
+    """rsl_rl ``symmetry_cfg.data_augmentation_func`` for an image-augmentation consistency loss (as DrAC, Raileanu
+    et al. 2021): with ``use_mirror_loss`` the actor's action means on the augmented maps ``z_<camera>`` (the second
+    slice) are pulled towards its detached means on the clean maps ``zc_<camera>`` (the first slice). Needs
+    ``camera_encoder.clean_maps``; keep ``use_data_augmentation`` off."""
+    obs_out = None
+    if obs is not None:
+        clean = obs.clone()
+        for key in list(obs.keys()):
+            if key.startswith("zc_"):
+                clean["z_" + key[3:]] = obs[key]
+        obs_out = th.cat([clean, obs], dim=0)
+    actions_out = None if actions is None else th.cat([actions, actions], dim=0)
+    return obs_out, actions_out
+
 
 _DISTRACTOR_SPECS: tuple[
     tuple[tuple[float, float, float], tuple[float, float, float], float], ...
@@ -148,6 +168,7 @@ class ReacherVffeEnv(ReacherEnv):
         self._canonicalize_tcp_quat = bool(
             cfg_encoder.get("canonicalize_tcp_quat", True)
         )
+        self._clean_maps = bool(cfg_encoder.get("clean_maps", False))
         is_real_robot = cfg.args is not None and cfg.args.control_type == Control.ROS
         self._enable_scene_distractors = (
             bool(cfg_encoder.get("scene_distractors", False)) and not is_real_robot
@@ -309,9 +330,18 @@ class ReacherVffeEnv(ReacherEnv):
         self.extras["observations"]["critic"] = critic_obs
         # one encoder pass over all cameras; clone() leaves inference mode for the policy update
         frames = th.cat([obs[CAMERA_MODALITIES[c]] for c in self._cameras])
+        clean_frames = frames
         if self._image_augmenter is not None and self._image_augmenter.is_active:
             frames = self._image_augmenter(frames)
         zs = self.encode(frames).clone().chunk(len(self._cameras))
+        if self._clean_maps:
+            zcs = (
+                self.encode(clean_frames).clone().chunk(len(self._cameras))
+                if frames is not clean_frames
+                else zs
+            )
+            for camera, zc in zip(self._cameras, zcs, strict=True):
+                self.extras["observations"][f"zc_{camera}"] = zc
         tcp_pose = (
             canonicalize_tcp_pose_quat(obs[Modality.TCP_POSE])
             if self._canonicalize_tcp_quat
@@ -331,6 +361,9 @@ class ReacherVffeEnv(ReacherEnv):
         ``obs_groups: {actor: [policy, z_scene, z_tool_left, z_tool_right], critic: [critic]}``."""
         groups = {"policy": agent_obs, "critic": self.extras["observations"]["critic"]}
         for camera in self._cameras:
-            if f"z_{camera}" in self.extras["observations"]:
-                groups[f"z_{camera}"] = self.extras["observations"][f"z_{camera}"]
+            for prefix in ("z_", "zc_"):
+                if f"{prefix}{camera}" in self.extras["observations"]:
+                    groups[f"{prefix}{camera}"] = self.extras["observations"][
+                        f"{prefix}{camera}"
+                    ]
         return TensorDict(groups, batch_size=self.num_envs, device=self.device)

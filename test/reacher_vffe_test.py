@@ -481,3 +481,42 @@ def test_sceneaug_q4_preset_builds_four_query_actor():
     q4w_aug = DomainRandomizationCfg.from_dict(q4w["dr"]).image_aug
     assert q4w_aug.bg_texture_prob == 0.0
     assert q4w_aug.scene_bg_texture_prob == 0.88
+
+
+def test_clean_consistency_pairs_pulls_augmented_towards_clean():
+    """The consistency loss (rsl_rl Symmetry mirror loss) compares the actor on the augmented maps with its detached
+    output on the clean maps ``zc_<camera>``."""
+    import torch as th
+    from rsl_rl.extensions import Symmetry
+    from tensordict import TensorDict
+
+    from aegis_gym.envs.reacher_vffe_env import clean_consistency_pairs
+
+    obs = TensorDict(
+        {
+            "policy": th.randn(4, 7),
+            "z_scene": th.randn(4, 2, 3, 3).half(),
+            "zc_scene": th.zeros(4, 2, 3, 3).half(),
+        },
+        batch_size=4,
+    )
+    pairs, actions = clean_consistency_pairs(None, obs, th.ones(4, 6))
+    assert pairs.batch_size[0] == 8 and actions.shape == (8, 6)
+    assert (pairs["z_scene"][:4] == 0).all()
+    assert (pairs["z_scene"][4:] == obs["z_scene"]).all()
+
+    class Batch:
+        observations = obs
+
+    def actor(td):
+        return td["z_scene"].float().flatten(1)[:, :6]
+
+    sym = Symmetry(
+        env=None,
+        data_augmentation_func=clean_consistency_pairs,
+        use_mirror_loss=True,
+        mirror_loss_coeff=1.0,
+    )
+    loss = sym.compute_loss(actor, Batch(), 4)
+    expected = (obs["z_scene"].float().flatten(1)[:, :6] ** 2).mean()
+    assert th.isclose(loss, expected)
