@@ -28,7 +28,8 @@ class CameraDropoutCfg(BaseCfg):
     min_steps: int = 0
     max_steps: int = 0
     # black, color (a random solid colour per camera), noise (uniform, new per frame), freeze (the last image
-    # before the drop, as a stalled stream)
+    # before the drop, as a stalled stream), exposure (the image strongly under- or overexposed and tinted, constant
+    # over the drop), mixed (black, color or noise, drawn per camera and episode)
     fill: str = "black"
     # the cameras that may drop (`CameraName` values, e.g. "cam_scene"); empty: all
     cameras: list[str] = field(default_factory=list)

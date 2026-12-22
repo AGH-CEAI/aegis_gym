@@ -264,6 +264,31 @@ def test_freeze_repeats_the_last_image_before_the_drop():
     assert th.allclose(frames[2], frames[1]) and th.allclose(frames[3], frames[1])
 
 
+def test_mixed_fill_draws_each_kind_and_keeps_it_over_the_drop():
+    wrapper = _dropout_wrapper(fill="mixed")
+    key = IMAGE_MODALITIES[0].value
+
+    first, second = (wrapper._augment(_images())[key].flatten(2) for _ in range(2))
+
+    flat = (first == first[..., :1]).all(dim=-1).all(dim=-1)
+    black = (first == 0.0).all(dim=-1).all(dim=-1)
+    assert black.any() and (flat & ~black).any() and (~flat).any()
+    assert th.equal(first[flat], second[flat])
+    assert not th.equal(first[~flat], second[~flat])
+
+
+def test_exposure_fill_scales_the_image_out_of_its_usual_range():
+    wrapper = _dropout_wrapper(fill="exposure")
+    key = IMAGE_MODALITIES[0].value
+
+    out = wrapper._augment(_images(0.5))[key]
+
+    brightness = out.mean(dim=(1, 2, 3))
+    assert ((brightness < 0.25) | (brightness > 0.75)).all()
+    assert (brightness < 0.25).any() and (brightness > 0.75).any()
+    assert out.min() >= 0.0 and out.max() <= 1.0
+
+
 def test_unknown_dropout_fill_is_rejected():
     wrapper = _dropout_wrapper(fill="checkerboard")
 

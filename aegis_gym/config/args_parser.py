@@ -312,7 +312,7 @@ def parse_arguments(
     p.add_argument(
         "--eval-blackout-fill",
         default=None,
-        help="With `--eval-camera-blackout`: black, color (a solid colour per episode; default) or noise.",
+        help="With `--eval-camera-blackout`: black, color (a solid colour per episode; default), noise, exposure or mixed.",
     )
     p.add_argument(
         "--eval-blackout-segment",

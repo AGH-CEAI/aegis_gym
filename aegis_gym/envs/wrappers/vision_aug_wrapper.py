@@ -16,6 +16,13 @@ from ..base_env import BaseEnv, ResetReturn, StepReturn
 from ..utils.push_t_visibility import project_points
 from .base_wrapper import BaseEnvWrapper
 
+# `camera_dropout.fill` "mixed": one of these per drop
+MIXED_DROPOUT_FILLS = ("black", "color", "noise")
+# `camera_dropout.fill` "exposure": the image times a gain, strongly under- or overexposed, +- a tint per channel
+EXPOSURE_UNDER = (0.05, 0.3)
+EXPOSURE_OVER = (3.0, 8.0)
+EXPOSURE_TINT = 0.4
+
 
 class VisionAugEnvWrapper(BaseEnvWrapper):
     """
@@ -180,7 +187,7 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             [not cfg.cameras or m.value in cfg.cameras for m in IMAGE_MODALITIES],
             device=dev,
         )
-        return {
+        profile = {
             "dropout_active": (th.rand(shape, device=dev) < cfg.prob) & may_drop,
             "dropout_start": th.randint(
                 cfg.min_start_steps,
@@ -193,6 +200,21 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             ),
             "dropout_color": th.rand(shape + (3,), device=dev),
         }
+        if cfg.fill == "mixed":
+            profile["dropout_kind"] = th.randint(
+                len(MIXED_DROPOUT_FILLS), shape, device=dev
+            )
+        elif cfg.fill == "exposure":
+            under = EXPOSURE_UNDER[0] + th.rand(shape, device=dev) * (
+                EXPOSURE_UNDER[1] - EXPOSURE_UNDER[0]
+            )
+            over = EXPOSURE_OVER[0] + th.rand(shape, device=dev) * (
+                EXPOSURE_OVER[1] - EXPOSURE_OVER[0]
+            )
+            gain = th.where(th.rand(shape, device=dev) < 0.5, under, over)
+            tint = 1.0 + EXPOSURE_TINT * (2.0 * profile["dropout_color"] - 1.0)
+            profile["dropout_gain"] = gain[..., None] * tint
+        return profile
 
     def _sample_target_occlusion(self, n: int) -> dict[str, th.Tensor]:
         """The goal boxes of `n` envs: [n] activity, side [px], start and length [steps]; [n, 2] offset [px], [n, 3] colour."""
@@ -348,19 +370,33 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             )
         if not dropped.any():
             return im
-        if fill == "black":
+        if fill == "mixed":
+            kind = prof["dropout_kind"][:, camera].view(-1, 1, 1, 1)
             replacement = th.zeros_like(im)
-        elif fill == "color":
-            replacement = prof["dropout_color"][
-                :, camera, : im.shape[1], None, None
-            ].expand_as(im)
-        elif fill == "noise":
-            replacement = th.rand_like(im)
+            for i, name in enumerate(MIXED_DROPOUT_FILLS):
+                replacement = th.where(
+                    kind == i, self._dropout_replacement(im, camera, name), replacement
+                )
         else:
-            raise ValueError(
-                f"Unknown camera dropout fill '{fill}', available: black, color, noise, freeze"
-            )
+            replacement = self._dropout_replacement(im, camera, fill)
         return th.where(dropped.view(-1, 1, 1, 1), replacement, im)
+
+    def _dropout_replacement(self, im: th.Tensor, camera: int, fill: str) -> th.Tensor:
+        """The images shown instead of `im` while `camera` is dropped."""
+        prof = self._aug_profile
+        channels = im.shape[1]
+        if fill == "black":
+            return th.zeros_like(im)
+        if fill == "color":
+            return prof["dropout_color"][:, camera, :channels, None, None].expand_as(im)
+        if fill == "noise":
+            return th.rand_like(im)
+        if fill == "exposure":
+            gain = prof["dropout_gain"][:, camera, :channels, None, None]
+            return (im * gain).clamp(0.0, 1.0)
+        raise ValueError(
+            f"Unknown camera dropout fill '{fill}', available: black, color, noise, exposure, mixed, freeze"
+        )
 
     def _apply_image_augmentation(self, im: th.Tensor, camera: int = 0) -> th.Tensor:
         aug = self._cfg
