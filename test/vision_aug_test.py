@@ -213,6 +213,19 @@ def test_a_drop_segment_starts_and_ends_on_its_steps():
     assert seen == [True, True, True, False, False]
 
 
+def test_a_drop_segment_starts_no_earlier_than_its_min_start():
+    wrapper = _dropout_wrapper(
+        min_start_steps=2, max_start_steps=2, min_steps=2, max_steps=2
+    )
+    key = IMAGE_MODALITIES[0].value
+    seen = []
+    for _ in range(6):
+        seen.append(bool((wrapper._augment(_images())[key] == 0.0).all()))
+        _steps(wrapper, 1)
+
+    assert seen == [False, False, True, True, False, False]
+
+
 def test_a_new_episode_restarts_the_drop_clock():
     wrapper = _dropout_wrapper(max_start_steps=0, min_steps=2, max_steps=2)
     key = IMAGE_MODALITIES[0].value
