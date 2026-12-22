@@ -25,8 +25,13 @@ class OnPolicyRunner(BasePolicyRunner):
         rsl_rl_cfg.update(cfg.logger_cfg.as_dict())
         rsl_rl_cfg["logger"] = resolve_log_writer_cfg(cfg.logger_cfg)
         rsl_rl_cfg.update(rsl_rl_cfg.pop("policy"))
-        if rsl_rl_cfg["actor"].get("readout_cfg") is None:
-            rsl_rl_cfg["actor"].pop("readout_cfg", None)  # only ReadoutModel takes it
+        for key in ("readout_cfg", "fusion_cfg", "world_model_cfg"):
+            if rsl_rl_cfg["actor"].get(key) is None:
+                rsl_rl_cfg["actor"].pop(key, None)  # only the readout models take them
+        if rsl_rl_cfg["algorithm"].get("world_model") is None:
+            rsl_rl_cfg["algorithm"].pop(
+                "world_model", None
+            )  # only WorldModelPPO takes it
         log_dir = cfg.logger_cfg.local_log_dir
         self.runner = RslRlOnPolicyRunner(
             env=env,

@@ -1,0 +1,147 @@
+# MVDeepMDP (Bartyzel, RA-L 2024) on the frozen-encoder maps: each camera map and the TCP pose a modality, fused by a
+# generalized product of experts (gPoE), with the latent world model trained after each PPO update
+# (runners/mvdeepmdp.py); otherwise as presets/reacher_vffe_attn.yaml. Deviation from the paper: PPO, not SAC.
+# Memory: as reacher_vffe_attn (256 envs, 24 GB); the world model adds ~32 envs x 24 steps of fused maps per step.
+env:
+  env_name: "reacher_vffe"
+  image_resolution: [128, 128]
+  # 0.1 rad/s (default) turns the TCP by at most 29 deg in the 5 s episode, but the target yaw is drawn from +-45 deg:
+  # ~30% of the episodes were unreachable (success ceiling 0.71). 0.2 rad/s reaches 57 deg.
+  action_max_angular_speed: 0.2  # rad/s
+  num_obs: 7  # TCP pose; the feature maps z_<camera> (128 x 28 x 28) are separate observation groups
+  env_specific_dict:
+    camera_encoder:
+      cameras: ["scene", "tool_left", "tool_right"]
+      backbone: "resnet18"
+      weights: "IMAGENET1K_V1"
+      last_layer: "layer2"
+      native_hw: [224, 224]
+      readout: "attention_pool"
+      pca_stats: null
+      pca_dim: null
+      precision: "fp16"
+
+rl:
+  class_name: "OnPolicyRunner" # Number of steps per environment per iteration
+  num_steps_per_env: 24  # Number of policy updates
+  max_iterations: 500
+  seed: 1
+  use_cameras: True
+  # Observations mapping
+  obs_groups: {"actor": ["policy", "z_scene", "z_tool_left", "z_tool_right"], "critic": ["critic"]}
+
+  # Logging parameters
+  save_interval: 100  # Check for potential saves every `save_interval` iterations
+  best_model_skip_iters: 100  # Ignore first N iterations when tracking best model
+  experiment_name: null
+  run_name: ""
+  algorithm:
+    class_name: "aegis_gym.runners.mvdeepmdp:WorldModelPPO"
+    # Training
+    learning_rate: 0.0003
+    num_learning_epochs: 5
+    # 8 (not 4): with 3 cameras the attention pools over 3 x 784 tokens of a 1536-sample minibatch (256 envs) need
+    # >14 GB of activations next to ~7 GB of Genesis + batch renderer (OOM on 24 GB); 768 samples fit
+    num_mini_batches: 8
+    schedule: "adaptive"  # adaptive, fixed
+    # Value function
+    value_loss_coef: 1.0
+    clip_param: 0.2
+    use_clipped_value_loss: True
+    # Surrogate loss
+    desired_kl: 0.01
+    entropy_coef: 0.0
+    gamma: 0.99
+    lam: 0.95
+    max_grad_norm: 1.0
+    # Miscellaneous
+    normalize_advantage_per_mini_batch: False
+    # Random network distilation
+    rnd_cfg: null
+    # Symmetry augmentation
+    symmetry_cfg: null
+    # the world model's loss (J_DYN, J_REW) and its own Adam, after each PPO update
+    world_model:
+      kl_weight: 1.0
+      reward_weight: 1.0
+      expert_kl_weight: 0.0
+      learning_rate: 0.0003
+      num_updates: 8
+      envs_per_batch: 32
+      max_grad_norm: 1.0
+  init_member_classes: {}
+  policy:
+    actor:
+      class_name: "aegis_gym.runners.mvdeepmdp:FusionReadoutModel"
+      # the VFFE paper's readout, one per camera map: 1 learned query, 4 heads over its 28 x 28 tokens
+      readout_cfg:
+        class_name: "enc_mem_dec.readouts:AttentionPool"
+        num_heads: 4
+        num_queries: 1
+      fusion_cfg:
+        fusion: "gpoe"
+        latent_dim: 128
+        feature_dim: 128
+        state_hidden_dims: [256, 256]
+        gate_hidden_dim: 256
+        detach_policy: true  # the encoders trained by the world model only (the paper)
+      world_model_cfg:
+        hidden_dims: [512, 512]
+        kl_balance: 0.8  # DreamerV3, against the representation collapse
+        free_nats: 1.0
+      hidden_dims: [128, 128, 64]
+      activation: "elu"  # original: "relu"
+      # no running normalization of z_t: with near-constant spatial-softmax keypoints it amplifies small appearance
+      # changes and breaks OOD robustness (VFFE finding, CLAUDE.md 5s)
+      obs_normalization: False
+      distribution_cfg:
+        class_name: "GaussianDistribution"  # state-dependent std: HeteroscedasticGaussianDistribution
+        init_std: 1.0
+        std_type: "scalar"  # 'scalar' or 'log'
+    critic:
+      class_name: "MLPModel"
+      hidden_dims: [128, 128, 64]
+      activation: "elu"
+      obs_normalization: False
+    # Reinitialize the last layer every `interval` iterations: `actor`, `critic` or `both`.
+    # An interval of 0 disables it.
+    reset_last_layer_weights: {"interval": 0, "part": "both"}
+    # Stop the gradient at the actor inputs, so the actor does not shape their representation.
+    detach_actor_grad: False
+logger:
+  # Policy preview video at the end of the training, `--no-record` disables it
+  enable_policy_preview: True
+
+dr:
+  enabled: True
+  image_aug:
+    enabled: True
+    per_episode_aug: True
+    brightness_jitter: 0.4
+    contrast_jitter: 0.3
+    gaussian_noise_std: 0.025
+    gamma_range: 0.25
+    channel_jitter: 0.05
+    blur_prob: 0.30
+    blur_kernel_size: 3
+    blur_sigma: 0.8
+    cutout:
+      prob: 0.3
+      min_size: 4
+      max_size: 12
+  pd_gains:
+    enabled: True
+    kp_noise: 0.10
+    kv_noise: 0.10
+  max_speed:
+    enabled: True
+    linear_speed_noise: 0.03
+    angular_speed_noise: 0.03
+  cameras_extrinsics:
+    enabled: True
+    scene_cam:
+      translation_std: 0.0
+      rotation_std_deg: 1.0
+    tool_cams:
+      translation_std: 0.001
+      rotation_std_deg: 0.6
