@@ -182,7 +182,12 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         )
         return {
             "dropout_active": (th.rand(shape, device=dev) < cfg.prob) & may_drop,
-            "dropout_start": th.randint(0, cfg.max_start_steps + 1, shape, device=dev),
+            "dropout_start": th.randint(
+                cfg.min_start_steps,
+                max(cfg.min_start_steps, cfg.max_start_steps) + 1,
+                shape,
+                device=dev,
+            ),
             "dropout_steps": th.randint(
                 cfg.min_steps, cfg.max_steps + 1, shape, device=dev
             ),

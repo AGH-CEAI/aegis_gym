@@ -253,14 +253,23 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
             raise ValueError(
                 "`--eval-camera-blackout` runs in the nominal domain, without `--eval-dr-seed`."
             )
+        segment = (
+            parse_blackout_segment(args.eval_blackout_segment, env.get_policy_dt())
+            if args.eval_blackout_segment
+            else None
+        )
         env = VisionAugEnvWrapper(
             env=env,
             cfg_image_aug=camera_blackout_aug(
-                args.eval_camera_blackout, args.eval_blackout_fill or "color"
+                args.eval_camera_blackout,
+                args.eval_blackout_fill or "color",
+                segment_steps=segment[1] if segment else None,
             ),
             cfg_env=cfg.env_cfg,
         )
         condition = f"blackout_{args.eval_camera_blackout}"
+        if segment:
+            condition = f"{condition}_{segment[0]}"
     elif is_bc and args.eval_dr_seed is not None and cfg.dr_cfg.enabled:
         env = VisionAugEnvWrapper(
             env=env, cfg_image_aug=cfg.dr_cfg.image_aug, cfg_env=cfg.env_cfg
@@ -330,12 +339,51 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     logger.info(f"Evaluation reported to: {target.get_output_log_web_page()}")
 
 
-def camera_blackout_aug(camera: str, fill: str) -> ImageAugCfg:
-    """Only `camera` replaced (`fill`) for whole episodes, no other image augmentation."""
+def parse_blackout_segment(
+    spec: str, policy_dt: float
+) -> tuple[str, tuple[int, int, int, int]]:
+    """
+    `MIN_START_S,MAX_START_S,MIN_LEN_S,MAX_LEN_S` [s] -> (the condition tag, the same in policy steps).
+    """
+    values = [float(v) for v in spec.split(",")]
+    if (
+        len(values) != 4
+        or min(values) < 0
+        or values[0] > values[1]
+        or values[2] > values[3]
+        or values[3] <= 0
+    ):
+        raise ValueError(
+            f"`--eval-blackout-segment` needs MIN_START_S,MAX_START_S,MIN_LEN_S,MAX_LEN_S, got '{spec}'."
+        )
+    steps = tuple(
+        max(1, round(v / policy_dt)) if i >= 2 else round(v / policy_dt)
+        for i, v in enumerate(values)
+    )
+    tag = "seg{:g}-{:g}s{:g}-{:g}s".format(*values)
+    return tag, steps
+
+
+def camera_blackout_aug(
+    camera: str, fill: str, segment_steps: tuple[int, int, int, int] | None = None
+) -> ImageAugCfg:
+    """
+    Only `camera` replaced (`fill`), no other image augmentation: for whole episodes, or with
+    `segment_steps` (min start, max start, min length, max length) for a transient segment.
+    """
     if camera not in {m.value for m in IMAGE_MODALITIES}:
         raise ValueError(
             f"Unknown camera '{camera}', available: {[m.value for m in IMAGE_MODALITIES]}"
         )
+    segment = {}
+    if segment_steps:
+        min_start, max_start, min_steps, max_steps = segment_steps
+        segment = {
+            "min_start_steps": min_start,
+            "max_start_steps": max_start,
+            "min_steps": min_steps,
+            "max_steps": max_steps,
+        }
     return ImageAugCfg(
         enabled=True,
         brightness_jitter=0.0,
@@ -345,7 +393,9 @@ def camera_blackout_aug(camera: str, fill: str) -> ImageAugCfg:
         channel_jitter=0.0,
         blur_prob=0.0,
         cutout=CutoutCfg(prob=0.0),
-        camera_dropout=CameraDropoutCfg(prob=1.0, fill=fill, cameras=[camera]),
+        camera_dropout=CameraDropoutCfg(
+            prob=1.0, fill=fill, cameras=[camera], **segment
+        ),
     )
 
 
