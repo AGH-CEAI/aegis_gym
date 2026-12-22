@@ -14,7 +14,7 @@ from aegis_gym.config.types import (
 
 from ..base_env import BaseEnv, ResetReturn, StepReturn
 from ..utils.push_t_visibility import project_points
-from .base_wrapper import BaseEnvWrapper
+from .base_wrapper import BaseEnvWrapper, innermost_env
 
 
 class VisionAugEnvWrapper(BaseEnvWrapper):
@@ -312,6 +312,15 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             )
         return im
 
+    def _tee_obs_mask_window(self, camera: int) -> th.Tensor:
+        """[N] the env's transient tee observation mask window (push_t), for the dropout's `cameras` only."""
+        cfg = self._cfg.camera_dropout
+        env = innermost_env(self._env)
+        t = env.episode_length_buf
+        in_window = (t >= env.tee_obs_mask_start) & (t < env.tee_obs_mask_end)
+        may_drop = not cfg.cameras or IMAGE_MODALITIES[camera].value in cfg.cameras
+        return in_window if may_drop else th.zeros_like(in_window)
+
     def _apply_camera_dropout(self, im: th.Tensor, camera: int) -> th.Tensor:
         prof = self._aug_profile
         start, steps = (
@@ -324,6 +333,8 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             & (t >= start)
             & ((steps <= 0) | (t < start + steps))
         )
+        if self._cfg.camera_dropout.sync_tee_obs_mask:
+            dropped = self._tee_obs_mask_window(camera)
         fill = self._cfg.camera_dropout.fill
         if fill == "freeze":
             last = self._last_frames.get(camera)
@@ -424,7 +435,9 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         if prof and aug.target_occlusion.prob > 0.0:
             im = self._apply_target_occlusion(im, camera)
 
-        if prof and aug.camera_dropout.prob > 0.0:
+        if prof and (
+            aug.camera_dropout.prob > 0.0 or aug.camera_dropout.sync_tee_obs_mask
+        ):
             im = self._apply_camera_dropout(im, camera)
 
         return im.clamp(0.0, 1.0)

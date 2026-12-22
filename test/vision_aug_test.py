@@ -501,3 +501,27 @@ def test_get_observations_applies_augmentation_once():
     wrapper._augment = spy
     wrapper.get_observations()
     assert calls == 1
+
+
+def test_the_synced_dropout_follows_the_env_tee_obs_mask_window_on_the_listed_cameras():
+    wrapper = _wrapper(
+        _no_photometric(
+            camera_dropout=CameraDropoutCfg(
+                prob=0.0, cameras=["cam_scene"], sync_tee_obs_mask=True
+            )
+        )
+    )
+    env = wrapper._env
+    env.episode_length_buf = th.full((NUM_ENVS,), 10.0)
+    env.tee_obs_mask_start = th.full((NUM_ENVS,), float("inf"))
+    env.tee_obs_mask_end = th.full((NUM_ENVS,), float("inf"))
+    env.tee_obs_mask_start[:8], env.tee_obs_mask_end[:8] = 5.0, 15.0
+    env.tee_obs_mask_start[8:16], env.tee_obs_mask_end[8:16] = 11.0, 20.0
+
+    out = wrapper._augment(_images())
+
+    scene = (out["cam_scene"] == 0.0).flatten(1).all(dim=1)
+    assert scene[:8].all() and not scene[8:].any()
+    assert all(
+        (out[m.value] == 0.5).all() for m in IMAGE_MODALITIES if m.value != "cam_scene"
+    )

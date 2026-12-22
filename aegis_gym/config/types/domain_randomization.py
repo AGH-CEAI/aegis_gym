@@ -30,6 +30,9 @@ class CameraDropoutCfg(BaseCfg):
     fill: str = "black"
     # the cameras that may drop (`CameraName` values, e.g. "cam_scene"); empty: all
     cameras: list[str] = field(default_factory=list)
+    # the listed cameras drop exactly in the env's transient tee observation mask windows (push_t
+    # `tee_obs_mask_prob`: the teacher sees the last seen tee pose then), instead of the own draw above
+    sync_tee_obs_mask: bool = False
 
 
 @dataclass(slots=True, frozen=True)
