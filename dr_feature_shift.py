@@ -12,6 +12,10 @@ action it reports:
 * ``retrieval``: fraction of augmented vectors whose nearest clean vector is their own state (can a nearest-pattern
   clean-up, e.g. a Hopfield layer with stored clean patterns, map them back?).
 
+The same statistics for the frozen feature maps themselves (``map_<camera>``: the map average-pooled to
+``MAP_POOL`` x ``MAP_POOL`` and flattened): whether the state information survives the augmentation before any
+trained readout.
+
 Launch like ``eval.py`` (same arguments, ``--load-rl-task-id`` / ``--load-rl-model-id``); results are logged to the
 ClearML task (``dr_feature_shift.json`` artifact and the console).
 """
@@ -30,6 +34,7 @@ from train import create_env, init_clearml_task
 NUM_DRAWS = 4
 SAMPLE_EVERY = 10
 NUM_PAIRS = 20000
+MAP_POOL = 7
 
 
 def _stats(clean: th.Tensor, aug: th.Tensor, gen: th.Generator) -> dict[str, float]:
@@ -106,9 +111,15 @@ def main() -> None:
             env.get_observations()
         )  # the rendered frames are cached for the state, the augmentation is not
         feats = {g: actor.readouts[g](obs[g].float()) for g in groups}
+        for g in groups:
+            pooled = th.nn.functional.adaptive_avg_pool2d(obs[g].float(), MAP_POOL)
+            feats[f"map_{g}"] = pooled.flatten(1)
         return feats, actor.get_latent(obs), policy(obs)
 
-    clean: dict[str, list[th.Tensor]] = {k: [] for k in [*groups, "latent", "action"]}
+    maps = [f"map_{g}" for g in groups]
+    clean: dict[str, list[th.Tensor]] = {
+        k: [] for k in [*maps, *groups, "latent", "action"]
+    }
     augmented: dict[str, list[th.Tensor]] = {k: [] for k in clean}
     max_steps = int(cfg.env_cfg.max_steps)
     with th.inference_mode(), env.nominal_domain():
@@ -117,7 +128,7 @@ def main() -> None:
             aug.clear_all()
             feats, latent, action = observe()
             if step % SAMPLE_EVERY == 0:
-                for g in groups:
+                for g in [*maps, *groups]:
                     clean[g].append(feats[g].float().cpu())
                 clean["latent"].append(latent.float().cpu())
                 clean["action"].append(action.float().cpu())
@@ -125,7 +136,7 @@ def main() -> None:
                 for _ in range(NUM_DRAWS):
                     aug.resample(all_envs)
                     f2, l2, a2 = observe()
-                    for g in groups:
+                    for g in [*maps, *groups]:
                         draws[g].append(f2[g].float().cpu())
                     draws["latent"].append(l2.float().cpu())
                     draws["action"].append(a2.float().cpu())
