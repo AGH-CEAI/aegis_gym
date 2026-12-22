@@ -92,7 +92,7 @@ def main() -> None:
         runner.load(ckpt)
     logger.info(f"Loaded {ckpt}")
     policy = runner.get_inference_policy(device=device)
-    actor = runner.alg.actor
+    actor = runner.runner.alg.actor
     groups = list(actor._image_groups)
     all_envs = th.arange(env.num_envs, device=device)
 

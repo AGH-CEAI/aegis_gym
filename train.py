@@ -488,13 +488,20 @@ def resume_runner(
         clearml_artifact_name=checkpoint_prefix(algorithm),
     ):
         runner.load(ckpt)
-    # the loaded optimizer state carries the checkpoint's learning rate: with the fixed schedule it would never
-    # change, so the configured `algorithm.learning_rate` (e.g. a smaller one for fine-tuning) takes effect here
-    alg = getattr(runner, "alg", None)
-    if alg is not None and hasattr(alg, "learning_rate") and hasattr(alg, "optimizer"):
+    # the loaded optimizer state carries the checkpoint's learning rate (and `OnPolicyRunner.load()` copies it into
+    # `alg.learning_rate`): with the fixed schedule it would never change, so the configured
+    # `algorithm.learning_rate` (e.g. a smaller one for fine-tuning) takes effect here
+    alg = getattr(getattr(runner, "runner", runner), "alg", None)
+    lr = (
+        (cfg.rl_cfg.as_dict().get("algorithm") or {}).get("learning_rate")
+        if algorithm == Algorithm.RL
+        else None
+    )
+    if alg is not None and lr is not None and hasattr(alg, "optimizer"):
+        alg.learning_rate = lr
         for group in alg.optimizer.param_groups:
-            group["lr"] = alg.learning_rate
-        logger.info(f">>> ({alg_name}) Learning rate after resume: {alg.learning_rate}")
+            group["lr"] = lr
+        logger.info(f">>> ({alg_name}) Learning rate after resume: {lr}")
     mark_task_as_resumed(
         algorithm=algorithm,
         ckpt=ckpt,
