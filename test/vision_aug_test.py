@@ -277,6 +277,29 @@ def test_mixed_fill_draws_each_kind_and_keeps_it_over_the_drop():
     assert not th.equal(first[~flat], second[~flat])
 
 
+def test_mixed_freeze_repeats_the_last_image_only_for_the_frozen_envs():
+    wrapper = _dropout_wrapper(
+        min_start_steps=1,
+        max_start_steps=1,
+        min_steps=2,
+        max_steps=2,
+        fill="mixed_freeze",
+    )
+    key = IMAGE_MODALITIES[0].value
+    frames = []
+    for value in (0.2, 0.4, 0.6, 0.8):
+        frames.append(wrapper._augment(_images(value))[key].clone())
+        _steps(wrapper, 1)
+
+    frozen = wrapper._aug_profile["dropout_kind"][:, 0] == 3
+    assert frozen.any() and not frozen.all()
+    assert th.allclose(frames[1][frozen], frames[0][frozen])
+    assert th.allclose(frames[2][frozen], frames[0][frozen])
+    changed = (frames[1] - frames[0]).abs().flatten(1).max(dim=1).values > 1e-6
+    assert changed[~frozen].all()
+    assert (frames[0] == 0.2).all() and (frames[3] == 0.8).all()
+
+
 def test_exposure_fill_scales_the_image_out_of_its_usual_range():
     wrapper = _dropout_wrapper(fill="exposure")
     key = IMAGE_MODALITIES[0].value
