@@ -137,7 +137,7 @@ def test_push_t_reset_reports_the_ended_episodes_metrics():
     env.last_pose_dist, env.last_tcp_dist = th.zeros(NUM_ENVS), th.zeros(NUM_ENVS)
     env.episode_sums, env.extras = {}, {}
     env.track_tee_contact = False
-    env.observe_tee_age = False
+    env.mask_tee_obs = False
     # the last step of the ended episodes (envs 0 and 1)
     env.success_buf = th.tensor([True, False, False])
     env.tee_off_table_buf = th.tensor([False, True, False])

@@ -19,7 +19,7 @@ def _env(prob: float, near_m: float = 0.07) -> PushTEnv:
     env.tee_obs_mask_start_s = [1.0, 1.0]
     env.tee_obs_mask_len_s = [2.0, 2.0]
     env.tee_obs_mask_near_m = near_m
-    env.observe_tee_age = prob > 0.0
+    env.mask_tee_obs = env.observe_tee_age = prob > 0.0
     env.episode_length_buf = th.zeros(N)
     env.tee_obs_mask_start = th.full((N,), float("inf"))
     env.tee_obs_mask_end = th.full((N,), float("inf"))
@@ -87,9 +87,14 @@ def test_near_the_tee_the_pose_stays_current_inside_the_window():
     assert age[1, 0] > 0 and age[0, 0] == 0
 
 
-@pytest.mark.parametrize("prob", [0.0, 0.5])
-def test_the_age_observation_is_appended_only_with_the_mask_on(prob: float):
+@pytest.mark.parametrize(
+    ("prob", "age", "dim"), [(0.0, True, 10), (0.5, True, 11), (0.5, False, 10)]
+)
+def test_the_age_observation_is_appended_only_with_the_mask_on(
+    prob: float, age: bool, dim: int
+):
     env = _env(prob=prob)
+    env.observe_tee_age = env.mask_tee_obs and age
     env.observe_reference = False
     env.observe_force = False
     env.goal_yaw = th.zeros(N)
@@ -103,6 +108,6 @@ def test_the_age_observation_is_appended_only_with_the_mask_on(prob: float):
     obs = env._build_agent_observations(
         {Modality.TCP_POSE: tcp, Modality.OBJECT_POSE: obj}
     )
-    assert obs.shape[1] == (11 if prob > 0 else 10)
+    assert obs.shape[1] == dim
     assert env.extras["observations"]["critic"].shape == obs.shape
     assert math.isfinite(float(obs.sum()))

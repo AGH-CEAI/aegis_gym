@@ -154,7 +154,8 @@ class PushTEnv(BaseEnv):
         self.tee_obs_mask_start_s = list(env_dict["tee_obs_mask_start_s"])
         self.tee_obs_mask_len_s = list(env_dict["tee_obs_mask_len_s"])
         self.tee_obs_mask_near_m = env_dict["tee_obs_mask_near_m"]
-        self.observe_tee_age = self.tee_obs_mask_prob > 0.0
+        self.mask_tee_obs = self.tee_obs_mask_prob > 0.0
+        self.observe_tee_age = self.mask_tee_obs and env_dict["tee_obs_mask_age"]
 
         self.success_thresh = env_dict["success_intersection_thresh"]
         self.pose_dist_scale = env_dict["pose_dist_scale"]
@@ -251,6 +252,8 @@ class PushTEnv(BaseEnv):
             "tee_obs_mask_start_s": [1.0, 6.0],
             "tee_obs_mask_len_s": [1.0, 4.0],
             "tee_obs_mask_near_m": 0.07,
+            # False: no age observation, e.g. to evaluate a policy trained without the mask under it
+            "tee_obs_mask_age": True,
             # the `action_l2` weight over the TCP distance to the tee footprint [m]: 1 up to `near`, linearly 0 at `far`;
             # `far` None: the whole workspace (a global control cost)
             "action_l2_near_m": 0.05,
@@ -612,7 +615,7 @@ class PushTEnv(BaseEnv):
             return
         episode_steps = self.episode_length_buf[envs_idx].clamp(min=1)
         self.episode_length_buf[envs_idx] = 0
-        if self.observe_tee_age:
+        if self.mask_tee_obs:
             self._sample_tee_obs_masks(envs_idx)
 
         randomize_domain = self._is_domain_randomized() and seeds is None
@@ -940,11 +943,14 @@ class PushTEnv(BaseEnv):
         if self.observe_force:
             extra.append(self._observe_contact_force())
         critic_obs = self._planar_obs(tcp_xy, tee_centroid, tee_yaw, extra)
-        if not self.observe_tee_age:
+        if not self.mask_tee_obs:
             self.extras["observations"]["critic"] = critic_obs
             return critic_obs
         seen_centroid, seen_yaw, age = self._update_tee_obs_mask(tee_centroid, tee_yaw)
         actor_obs = self._planar_obs(tcp_xy, seen_centroid, seen_yaw, extra)
+        if not self.observe_tee_age:
+            self.extras["observations"]["critic"] = critic_obs
+            return actor_obs
         # the age appended last to both (the critic's is the same: it knows the pose is stale)
         self.extras["observations"]["critic"] = th.cat([critic_obs, age], dim=-1)
         return th.cat([actor_obs, age], dim=-1)
