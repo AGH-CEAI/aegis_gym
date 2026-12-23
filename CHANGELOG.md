@@ -39,8 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 ### Fixed
 
-- The simulated scene camera matches the real one (`env.scene_camera`: pose and field of view fitted to a photo of the arm): it was 27 px off on average in the 704 x 704 image, the objects on the table by ~25 mm. `null`, or a config stored before, keeps the nominal URDF camera.
-- The simulated table is 0.90 m wide as the real one (was 0.84 m); it also moves the table edges of `tee_off_table`.
+- [PR-201](https://github.com/AGH-CEAI/aegis_gym/pull/201) - The simulated scene camera matches the real one (`env.scene_camera`: pose and field of view fitted to a photo of the arm): it was 27 px off on average in the 704 x 704 image, the objects on the table by ~25 mm. `null`, or a config stored before, keeps the nominal URDF camera.
+- [PR-201](https://github.com/AGH-CEAI/aegis_gym/pull/201) - The simulated table is 0.90 m wide as the real one (was 0.84 m); it also moves the table edges of `tee_off_table`.
 - [PR-195](https://github.com/AGH-CEAI/aegis_gym/pull/195) - `--resume --load-bc-task-id`, `eval.py --load-bc-task-id` and `--preview-checkpoints -a bc` find the BC checkpoints of the ClearML task (`checkpoint_<N>`, they looked for `model_<N>`).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -`GenesisManipulator._tare_envs()` now records per-env gravity-at-bias via `BaseManipulator.note_ft_bias_pose(mask=...)`, fixing a `-13.33 N` false gravity offset in `get_ft_wrench_compensated()` after admittance activation.
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -Fixed in-place mutation of `RobotCfg.default_arm_dof` during `GenesisManipulator._setup_config()`.
