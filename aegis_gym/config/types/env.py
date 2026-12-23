@@ -5,6 +5,15 @@ from .enum_types import CamerasSetup
 
 
 @dataclass(slots=True)
+class SceneCameraCfg(BaseCfg):
+    """Pinhole model of the real scene camera's (cropped) image, the principal point in its centre."""
+
+    pos: list[float]  # [m] in the robot base frame
+    quat: list[float]  # (w, x, y, z) of the optical frame: x right, y down, z forward
+    fov: float  # [deg] vertical
+
+
+@dataclass(slots=True)
 class EnvCfg(BaseCfg):
     env_name: str
     num_envs: int
@@ -25,3 +34,6 @@ class EnvCfg(BaseCfg):
     workbench_size: list[float]
     env_specific_dict: dict
     obs_lead_s: float = 0.01
+    # None: the nominal URDF pose and 38 deg, as in the runs before the calibration (their stored
+    # configs have no such entry, so their policies are still evaluated with the camera they know)
+    scene_camera: SceneCameraCfg | None = None
