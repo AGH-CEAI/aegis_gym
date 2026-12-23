@@ -22,8 +22,8 @@ from .domain_randomization import (
     FtSensorDynamicsCfg,
     ImageAugCfg,
     MaxSpeedCfg,
-    ObjectPhysicsDRCfg,
     ObjectColorCfg,
+    ObjectPhysicsDRCfg,
     PDGainCfg,
     TargetOcclusionCfg,
 )
@@ -39,7 +39,7 @@ from .enum_types import (
     Control,
     Modality,
 )
-from .env import EnvCfg
+from .env import EnvCfg, SceneCameraCfg
 from .exp_config import ExpConfig
 from .logger import POLICY_PREVIEW_SEEDS, LoggerCfg
 from .rl import (
@@ -90,13 +90,14 @@ __all__ = [
     "MemoryCfg",
     "Modality",
     "MultimodalCfg",
-    "ObjectPhysicsDRCfg",
     "ObjectColorCfg",
+    "ObjectPhysicsDRCfg",
     "PDGainCfg",
     "PolicyBCCfg",
     "PolicyCfg",
     "RLCfg",
     "RobotCfg",
+    "SceneCameraCfg",
     "TargetOcclusionCfg",
     "ToggleCfg",
     "VisionEncoderCfg",

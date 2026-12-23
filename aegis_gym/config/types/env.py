@@ -5,6 +5,15 @@ from .enum_types import CamerasSetup
 
 
 @dataclass(slots=True)
+class SceneCameraCfg(BaseCfg):
+    """Pinhole model of the real scene camera's (cropped) image, the principal point in its centre."""
+
+    pos: list[float]  # [m] in the robot base frame
+    quat: list[float]  # (w, x, y, z) of the optical frame: x right, y down, z forward
+    fov: float  # [deg] vertical
+
+
+@dataclass(slots=True)
 class EnvCfg(BaseCfg):
     env_name: str
     num_envs: int
@@ -29,3 +38,6 @@ class EnvCfg(BaseCfg):
     # table never slides below it: keep it low (e.g. 0.01) for the object's own friction and its domain
     # randomization to decide the object-table friction
     table_friction: float = 0.6
+    # None: the nominal URDF pose and 38 deg, as in the runs before the calibration (their stored
+    # configs have no such entry, so their policies are still evaluated with the camera they know)
+    scene_camera: SceneCameraCfg | None = None
