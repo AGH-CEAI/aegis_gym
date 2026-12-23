@@ -192,8 +192,12 @@ class ReacherEnv(BaseEnv):
         self._scene.update_state()
         return ResetReturn(self.get_observations(), self.extras)
 
+    def get_seeded_object_pose(self, seeds: Sequence[int]) -> th.Tensor:
+        """[len(seeds), 7] object poses of `reset_seeded()`."""
+        return self._get_random_object_pose(num_reset=len(seeds), seeds=seeds)
+
     def _reset_idx_seeded(self, envs_idx: th.Tensor, seeds: Sequence[int]) -> None:
-        obj_pose = self._get_random_object_pose(num_reset=len(seeds), seeds=seeds)
+        obj_pose = self.get_seeded_object_pose(seeds)
         self.reset_idx(envs_idx=envs_idx, obj_pose=obj_pose)
 
     def reset_idx(self, envs_idx: th.Tensor, obj_pose: th.Tensor | None = None) -> None:

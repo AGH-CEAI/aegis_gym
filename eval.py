@@ -36,6 +36,7 @@ from aegis_gym.runners.policy_preview import (
     preview_iteration,
     reset_policy_memory,
 )
+from aegis_gym.runners.target_trials import run_target_trials, save_trials
 from train import (
     DEFAULT_FINAL_EVAL_EPISODES,
     FINAL_EVAL_TITLE,
@@ -325,6 +326,19 @@ def eval_policy_single(
         policy = make_visual_bc_policy(
             env=env, bc_policy=policy, state_obs=cfg.bc_cfg.policy.state_obs
         )
+    if args.target_seeds:
+        rows = run_target_trials(
+            env=env, policy=policy, seeds=args.target_seeds, max_steps=max_steps
+        )
+        if rows:
+            path = Path(cfg.logger_cfg.local_log_dir) / "target_trials.csv"
+            save_trials(rows, path)
+            clearml_task.upload_artifact("target_trials", artifact_object=path)
+            clearml_task.get_logger().report_single_value(
+                "target_trials/success_rate",
+                sum(r["success"] for r in rows) / len(rows),
+            )
+        return
     obs, _ = env.reset()
     metrics = run_eval(
         env=env,
