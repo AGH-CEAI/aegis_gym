@@ -22,6 +22,7 @@ from aegis_gym.config.types import CameraName, ExpConfig
 from aegis_gym.envs.base_env import BaseEnv, Modality, ResetReturn, StepReturn
 from aegis_gym.envs.manipulator import BaseManipulator
 from aegis_gym.envs.objects import BaseMesh, BaseURDF, ObjectProperties, ObjectType
+from aegis_gym.envs.obs_history import ObsHistory
 
 from .registry import register_env
 from .scene import BaseScene
@@ -53,6 +54,8 @@ class PushTEnv(BaseEnv):
     control = "velocity"  # `env_specific_dict["control"]`
     observe_reference = False
     observe_force = False
+
+    _obs_histories: tuple[ObsHistory, ...] = ()
 
     def __init__(self, scene: BaseScene, cfg: ExpConfig):
         super().__init__(scene=scene, cfg=cfg)
@@ -193,6 +196,13 @@ class PushTEnv(BaseEnv):
         )
         self.observe_force = env_dict["observe_force"]
         self.force_obs_scale = env_dict["force_obs_scale"]
+        self._force_history = ObsHistory(
+            env_dict["force_obs_history"], ema=env_dict["force_obs_ema"]
+        )
+        self._action_history = ObsHistory(
+            env_dict["action_obs_history"], start_from_zero=True
+        )
+        self._obs_histories = (self._force_history, self._action_history)
         self.tee_render_color = tuple(env_dict["tee_render_color"])
         tee_color = env_dict["tee_color"]
         self.tee_color = tuple(tee_color) if tee_color is not None else None
@@ -310,6 +320,12 @@ class PushTEnv(BaseEnv):
             "observe_force": False,
             # [m/N] the observed force is scaled to the static spring deflection, 1 / K of A1
             "force_obs_scale": 0.002,
+            # the student's `contact_force_history`: the number of the last policy steps and the
+            # low-pass filter of its samples (1: none); the arm vibrates at 1-12 Hz when it moves
+            "force_obs_history": 8,
+            "force_obs_ema": 1.0,
+            # the student's `action_history`: the number of the last executed actions
+            "action_obs_history": 3,
             # the tee's colour in the sim render; neutral grey for the tee recolouring (the image
             # augmentation's `tee_color`), which keeps the rendered shading
             "tee_render_color": [0.02, 0.02, 0.02],
@@ -329,6 +345,8 @@ class PushTEnv(BaseEnv):
             **super()._build_state_obs_fns(),
             "reference_offset": self._observe_reference_offset,
             "contact_force": self._observe_contact_force,
+            "contact_force_history": self._observe_contact_force_history,
+            "action_history": self._observe_action_history,
             "tee_pose": self._observe_planar_tee_pose,
             "goal_pose": self._observe_planar_goal_pose,
             "tee_contact": self._observe_tee_contact,
@@ -363,6 +381,17 @@ class PushTEnv(BaseEnv):
         sensor_quat = self.get_modality_observation(Modality.TCP_POSE)[:, 3:]
         force = transform_by_quat(self.manipulator.get_ft_wrench()[:, :3], sensor_quat)
         return force[:, :2] * self.force_obs_scale
+
+    def _observe_contact_force_history(self) -> th.Tensor:
+        """[N, 2 * force_obs_history] the last `contact_force` samples, filtered with `force_obs_ema`."""
+        return self._force_history.read(self._observe_contact_force())
+
+    def _observe_action_history(self) -> th.Tensor:
+        """
+        [N, 2 * action_obs_history] the last executed actions; with the force they tell the tool's
+        inertial load from a contact.
+        """
+        return self._action_history.read(self.actions)
 
     def get_tee_mask(self, camera: CameraName) -> th.Tensor | None:
         """[N, H, W] bool, the tee's pixels in the last image of `camera` (with `tee_color`, the sim)."""
@@ -587,6 +616,8 @@ class PushTEnv(BaseEnv):
         """
         if len(envs_idx) == 0:
             return
+        for history in self._obs_histories:
+            history.restart(envs_idx)
         episode_steps = self.episode_length_buf[envs_idx].clamp(min=1)
         self.episode_length_buf[envs_idx] = 0
 
@@ -723,6 +754,8 @@ class PushTEnv(BaseEnv):
 
     def _step(self, actions: th.Tensor) -> StepReturn:
         self.episode_length_buf += 1
+        for history in self._obs_histories:
+            history.advance()
 
         actions = squash_actions(
             actions, mode=self.action_squash, beta=self.action_squash_beta

@@ -8,6 +8,7 @@ from clearml.utilities.proxy_object import ProxyDictPreWrite
 
 from aegis_gym.envs import BaseEnv, PushTEnv, ReacherEnv
 from aegis_gym.envs.base_env import Modality
+from aegis_gym.envs.obs_history import ObsHistory
 
 NUM_ENVS = 3
 MAX_EPISODE_LENGTH = 5
@@ -273,6 +274,19 @@ def test_push_t_contact_force_is_the_world_xy_force_scaled():
 
     assert state.shape == (NUM_ENVS, 2)
     assert state[0].tolist() == pytest.approx([0.0, 0.02], abs=1e-6)
+
+
+def test_push_t_force_and_action_histories_are_state_terms():
+    env = _state_obs_env()
+    env._force_history = ObsHistory(4)
+    env._action_history = ObsHistory(3, start_from_zero=True)
+    env._observe_contact_force = lambda: th.full((NUM_ENVS, 2), 0.5)
+    env.actions = th.ones(NUM_ENVS, 2)
+
+    state = env.get_state_obs(["contact_force_history", "action_history"])
+
+    assert state.shape == (NUM_ENVS, 2 * 4 + 2 * 3)
+    assert state[0].tolist() == [0.5] * 8 + [0.0] * 6
 
 
 def test_push_t_tee_contact_is_a_column_of_the_robot_touching_the_tee():

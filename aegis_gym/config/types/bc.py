@@ -86,6 +86,9 @@ class DynamicsCfg(BaseCfg):
     # the world model) or "moments" (the last step's joint mean and log variance, its own transition
     # trained with the KL to the next observation posterior - a filter carrying its uncertainty)
     prior_input: str = "sample"
+    # the transitions and reward decoders get the last this many executed actions, not only a_t (the
+    # admittance and the arm lag behind the actions); above 1 not with the `prior_expert`
+    action_history: int = 1
 
 
 @dataclass(slots=True)

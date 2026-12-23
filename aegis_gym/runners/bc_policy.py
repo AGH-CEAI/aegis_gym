@@ -88,6 +88,21 @@ LOG_VAR_MIN, LOG_VAR_MAX = -8.0, 4.0
 DYNAMICS_EXPERT = "dynamics"
 
 
+def _stack_past_actions(
+    actions: th.Tensor, episode_starts: th.Tensor, length: int
+) -> th.Tensor:
+    """
+    [time, batch, length * A] each step's action and its `length - 1` previous ones of the same episode,
+    the newest first; zeros before the episode's (or the chunk's) first step.
+    """
+    stacked = [actions]
+    for _ in range(length - 1):
+        previous = th.zeros_like(actions)
+        previous[1:] = stacked[-1][:-1]
+        stacked.append(previous * ~episode_starts.bool().unsqueeze(-1))
+    return th.cat(stacked, dim=-1)
+
+
 class MomentsTransition(nn.Module):
     """p(z_t | mean_{t-1}, log var_{t-1}, a_{t-1}): a diagonal Gaussian over the latent from the last joint's moments."""
 
@@ -447,6 +462,12 @@ class Policy(nn.Module):
                 raise ValueError(
                     "multimodal.dynamics needs the poe / gpoe fusion and a memory (chunks)"
                 )
+            if cfg_dyn.action_history < 1 or (
+                cfg_dyn.action_history > 1 and cfg_dyn.prior_expert
+            ):
+                raise ValueError(
+                    "multimodal.dynamics.action_history needs to be >= 1, and 1 with the prior_expert"
+                )
             from enc_mem_dec.multimodal import MultimodalDynamics
 
             # the images before the KL balancing don't know these arguments
@@ -459,7 +480,7 @@ class Policy(nn.Module):
             self.dynamics = MultimodalDynamics(
                 self.multimodal.encoders.names,
                 latent_dim=self._cfg.multimodal.latent_dim,
-                action_dim=action_dim,
+                action_dim=action_dim * cfg_dyn.action_history,
                 hidden_dims=cfg_dyn.hidden_dims,
                 reward=cfg_dyn.reward_weight > 0,
                 **balancing,
@@ -961,7 +982,11 @@ class Policy(nn.Module):
             joint_latent=latent[:-1],
             next_experts=Gaussian(mean[1:], log_var[1:]),
             next_joint=Gaussian(joint_mean[1:], joint_log_var[1:]),
-            action=executed_actions[:-1],
+            action=_stack_past_actions(
+                executed_actions,
+                episode_starts,
+                self._cfg.multimodal.dynamics.action_history,
+            )[:-1],
             reward=rewards[:-1] if self.dynamics.rewards is not None else None,
             valid=~episode_starts[1:],
             expert_valid=expert_valid,

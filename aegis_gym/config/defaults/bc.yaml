@@ -116,7 +116,8 @@ policy:
   # the non-image inputs, the env's state terms ([] for none): tcp_pose (7), teacher_obs (the
   # teacher's full observation, privileged: a sim-only sanity check); push_t adds
   # reference_offset (2, admittance reference - TCP in XY), contact_force (2, the tared F/T force
-  # in world XY x the env's force_obs_scale), tee_pose (4, privileged) and goal_pose (4), the
+  # in world XY x the env's force_obs_scale), contact_force_history (2 x the env's force_obs_history,
+  # its last steps), action_history (2 x action_obs_history), tee_pose (4, privileged) and goal_pose (4), the
   # latter two as x, y, sin / cos yaw in the world frame
   state_obs: ["tcp_pose"]
   action_head_hidden_dims: [128, 128, 64]
@@ -192,6 +193,7 @@ policy:
       free_nats: 0.0  # each dynamics KL clipped from below at this many nats; 0: none
       # the prior expert's input: "sample" (the last joint latent) or "moments" (its mean and log variance)
       prior_input: "sample"
+      action_history: 1  # the transitions and reward decoders get the last this many executed actions
 # training settings
 buffer_size: 1000
 save_freq: 50

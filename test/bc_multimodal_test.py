@@ -6,7 +6,12 @@ import yaml
 from bc_memory_test import CPU, DEFAULT_BC_CFG, _TrainingEnv, _TrainingLogger
 
 from aegis_gym.config.types import BCCfg, PolicyBCCfg
-from aegis_gym.runners.bc_policy import ExperienceBuffer, Policy, camera_modality
+from aegis_gym.runners.bc_policy import (
+    ExperienceBuffer,
+    Policy,
+    _stack_past_actions,
+    camera_modality,
+)
 from aegis_gym.runners.bc_runner import BehaviorCloningRunner
 
 pytest.importorskip("enc_mem_dec.multimodal")
@@ -392,11 +397,14 @@ def test_training_with_the_world_model_updates_its_transitions_and_rewards(
     assert any(k.startswith("dynamics.rewards.camera_0.") for k in changed)
 
 
-def _world_model_policy(detach: bool) -> Policy:
+def _world_model_policy(detach: bool, **dynamics) -> Policy:
     th.manual_seed(0)
     return Policy(
         cfg_policy=_policy_cfg(
-            _multimodal("gpoe", dynamics=DYNAMICS | {"detach_policy": detach}), IDENTITY
+            _multimodal(
+                "gpoe", dynamics=DYNAMICS | {"detach_policy": detach} | dynamics
+            ),
+            IDENTITY,
         ),
         action_dim=2,
         state_obs_dim=9,
@@ -414,6 +422,35 @@ def _encoder_grad(policy: Policy) -> float:
         for p in policy.multimodal.encoders.parameters()
         if p.grad is not None
     )
+
+
+def test_past_actions_are_stacked_within_the_episode():
+    actions = th.arange(1.0, 6.0).reshape(5, 1, 1)
+    starts = th.tensor([True, False, False, True, False]).unsqueeze(-1)
+
+    stacked = _stack_past_actions(actions, starts, length=3)
+
+    assert stacked[:, 0].tolist() == [
+        [1.0, 0.0, 0.0],
+        [2.0, 1.0, 0.0],
+        [3.0, 2.0, 1.0],
+        [4.0, 0.0, 0.0],
+        [5.0, 4.0, 0.0],
+    ]
+
+
+def test_world_model_predicts_from_the_last_actions():
+    policy = _world_model_policy(detach=False, action_history=3)
+    starts = th.zeros(4, 3, dtype=th.bool)
+    policy.sequence(th.rand(4, 3, 9, 16, 16), th.rand(4, 3, 9), starts, burn_in=0)
+    actions = th.rand(4, 3, 2, requires_grad=True)
+
+    losses = policy.world_model_losses(actions, th.rand(4, 3), starts)
+    losses["dynamics_kl"].backward()
+
+    assert actions.grad[0].abs().sum() > 0
+    with pytest.raises(ValueError, match="action_history"):
+        _prior_policy(action_history=3)
 
 
 @pytest.mark.parametrize("detach", [False, True])
