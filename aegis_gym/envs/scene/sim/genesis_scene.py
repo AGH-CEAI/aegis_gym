@@ -26,6 +26,7 @@ from aegis_gym.envs.objects import (
     ObjectProperties,
     ObjectType,
 )
+from aegis_gym.envs.utils.camera_pose import scene_camera_offset
 
 from ..base_scene import BaseScene, RandomizationType
 
@@ -216,8 +217,12 @@ class GenesisScene(BaseScene):
         def_pos = (0.0, 0.0, 0.0)
         match cameras_setup:
             case CamerasSetup.DEFAULT:
+                scene_cam = self._cfg_env.scene_camera
                 self._setup_add_camera(
-                    scene=scene, name=CameraName.CAMERA_SCENE, pos=def_pos, fov=38
+                    scene=scene,
+                    name=CameraName.CAMERA_SCENE,
+                    pos=def_pos,
+                    fov=38 if scene_cam is None else scene_cam.fov,
                 )
                 self._setup_add_camera(
                     scene=scene, name=CameraName.CAMERA_TOOL_LEFT, pos=def_pos, fov=30
@@ -265,7 +270,7 @@ class GenesisScene(BaseScene):
         scene: gs.Scene,
         name: CameraName,
         pos: tuple[float, float, float],
-        fov: int,  # deg
+        fov: float,  # deg
         lookat: tuple[float, float, float] = (0.0, 0.0, 0.0),
         resolution: tuple | None = None,
         show_cameras_gui: bool = False,
@@ -295,6 +300,20 @@ class GenesisScene(BaseScene):
             ],
             dtype=np.float32,
         )
+        if self._cfg_env.scene_camera is None:
+            get_logger("GenesisScene").warning(
+                "env.scene_camera is not set: the scene camera is at its nominal URDF pose, "
+                "which doesn't match the real one"
+            )
+        else:
+            link = self.manipulator.get_robot_link(
+                link=CAMERAS_LINKS[CameraName.CAMERA_SCENE]
+            )
+            scene_offset_T = scene_camera_offset(
+                self._cfg_env.scene_camera,
+                link_pos=link.get_pos().reshape(-1, 3)[0].cpu().numpy(),
+                link_quat=link.get_quat().reshape(-1, 4)[0].cpu().numpy(),
+            )
         tool_offset_T = np.array(
             [
                 [1.0, 0.0, 0.0, 0.0],

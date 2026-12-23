@@ -35,7 +35,7 @@ from .enum_types import (
     Control,
     Modality,
 )
-from .env import EnvCfg
+from .env import EnvCfg, SceneCameraCfg
 from .exp_config import ExpConfig
 from .logger import POLICY_PREVIEW_SEEDS, LoggerCfg
 from .rl import (
@@ -90,6 +90,7 @@ __all__ = [
     "PolicyCfg",
     "RLCfg",
     "RobotCfg",
+    "SceneCameraCfg",
     "ToggleCfg",
     "VisionEncoderCfg",
 ]
