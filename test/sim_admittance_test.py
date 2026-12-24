@@ -4,10 +4,13 @@ import pytest
 import torch as th
 
 from aegis_gym.config import ConfigManager as cm
+from aegis_gym.config.types import RobotCfg
 from aegis_gym.envs.manipulator.base_manipulator import BaseManipulator
 from aegis_gym.envs.manipulator.sim.sim_admittance import (
     AdmittanceParams,
+    ArmChainParams,
     SimAdmittance,
+    SimArmChain,
 )
 
 
@@ -193,8 +196,94 @@ def test_new_admittance_and_dr_config_defaults():
         assert cfg.robot_cfg.admittance_substeps == 2
         assert cfg.robot_cfg.admittance_humble_spring is False
         assert cfg.robot_cfg.admittance_tracking_lag_s == pytest.approx(0.055)
+        assert cfg.robot_cfg.admittance_arm_chain is True
         assert cfg.dr_cfg.admittance.enabled is False
         assert cfg.dr_cfg.ft_sensor_dynamics.enabled is False
         assert cfg.dr_cfg.object_physics.enabled is False
     finally:
         cm._global_cfg = None
+
+
+def test_robot_configs_stored_before_the_arm_chain_keep_the_lag_model():
+    robot = cm._get_default_config_dict()["robot"]
+    del robot["admittance_arm_chain"]
+
+    assert RobotCfg.from_dict(robot).admittance_arm_chain is False
+
+
+def _arm_chain(num_envs: int = 1, **overrides) -> tuple[SimAdmittance, SimArmChain]:
+    admittance = SimAdmittance(num_envs, th.device("cpu"), AdmittanceParams())
+    params = {
+        "delay_s": 0.02,
+        "bandwidth": 158.0,
+        "damping_ratio": 1.21,
+        "tool_mass": 1.106,
+        "observation_delay_s": 0.0247,
+        "joint_damping": 5.0,
+    } | overrides
+    chain = SimArmChain(admittance, ArmChainParams(**params), policy_dt=0.04)
+    chain.start(th.zeros(num_envs, 3), th.ones(num_envs, dtype=th.bool))
+    return admittance, chain
+
+
+def _run(chain: SimArmChain, steps, force: float = 0.0, extra_delay_s: float = 0.0):
+    """The x positions after each policy step of the reference moving by `steps` [m]."""
+    num_envs = chain.pos.shape[0]
+    ref, positions = th.zeros(num_envs, 3), []
+    push = th.tensor([[force, 0.0, 0.0]]).expand(num_envs, -1)
+    for dx in steps:
+        dp = th.tensor([[dx, 0.0, 0.0]]).expand(num_envs, -1)
+        for i in range(2):
+            chain.integrate(
+                0.02 * i, 0.02, ref, dp, push, th.full((num_envs, 1), extra_delay_s)
+            )
+        chain.finish_segment(dp)
+        ref = ref + dp
+        positions.append(chain.pos[:, 0].clone())
+    return th.stack(positions)
+
+
+def test_arm_chain_settles_at_the_spring_deflection():
+    _, chain = _arm_chain()
+
+    positions = _run(chain, [0.0] * 100, force=5.0)
+
+    assert positions[-1].item() == pytest.approx(5.0 / 500.0, rel=1e-2)
+
+
+def test_arm_chain_overshoots_a_stopped_reference_and_returns():
+    _, chain = _arm_chain()
+
+    positions = _run(chain, [0.008] * 25 + [0.0] * 60)
+
+    assert positions[24:].max().item() > 25 * 0.008 + 0.002
+    assert positions[-1].item() == pytest.approx(25 * 0.008, abs=1e-4)
+
+
+def test_arm_chain_integrates_the_tracking_lag_away():
+    ref = th.arange(1, 41) * 0.008
+
+    lag = ref - _run(_arm_chain()[1], [0.008] * 40)[:, 0]
+
+    assert lag[1] > 0.005
+    assert abs(lag[-1]) < 0.0055 and lag[-1] < lag[1]
+
+
+def test_arm_chain_extra_delay_starts_later():
+    first = [
+        _run(_arm_chain()[1], [0.008] * 2, extra_delay_s=d)[-1].item()
+        for d in (0.0, 0.01)
+    ]
+
+    assert first[1] < first[0]
+
+
+def test_arm_chain_start_resets_only_the_masked_envs():
+    _, chain = _arm_chain(num_envs=2)
+    _run(chain, [0.008] * 5)
+    moved = chain.pos.clone()
+
+    chain.start(th.zeros(2, 3), th.tensor([True, False]))
+
+    assert chain.pos[0].abs().max() == 0.0 and chain.vel[0].abs().max() == 0.0
+    assert th.equal(chain.pos[1], moved[1])

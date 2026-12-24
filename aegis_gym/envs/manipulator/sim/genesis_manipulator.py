@@ -20,7 +20,12 @@ from aegis_gym.aux.logging import get_logger
 from aegis_gym.config.types import CameraName, DomainRandomizationCfg, RobotCfg
 from aegis_gym.envs.manipulator.base_manipulator import BaseManipulator, CameraModality
 
-from .sim_admittance import AdmittanceParams, SimAdmittance
+from .sim_admittance import (
+    AdmittanceParams,
+    ArmChainParams,
+    SimAdmittance,
+    SimArmChain,
+)
 
 RigidLink = TypeVar
 
@@ -205,6 +210,20 @@ class GenesisManipulator(BaseManipulator):
                 humble_spring=cfg_robot.admittance_humble_spring,
             ),
         )
+        self._arm_chain: SimArmChain | None = None
+        if cfg_robot.admittance_arm_chain:
+            self._arm_chain = SimArmChain(
+                self._admittance,
+                ArmChainParams(
+                    delay_s=cfg_robot.admittance_arm_delay_s,
+                    bandwidth=cfg_robot.admittance_arm_bandwidth,
+                    damping_ratio=cfg_robot.admittance_arm_damping_ratio,
+                    tool_mass=cfg_robot.admittance_tool_mass,
+                    observation_delay_s=cfg_robot.admittance_observation_delay_s,
+                    joint_damping=cfg_robot.admittance_joint_damping,
+                ),
+                policy_dt=policy_dt,
+            )
         self._a1_commanded = th.zeros(num_envs, 3, device=self.device)
         self._pending_admittance: dict[str, th.Tensor | bool | None] | None = None
         self._step_avg_wrench: th.Tensor | None = None
@@ -555,7 +574,25 @@ class GenesisManipulator(BaseManipulator):
             rotvec_to_quat(frac * applied_dr), prev_ref_quat
         )
 
-        if adm.params.humble_spring:
+        velocity_ff = lin_vel + adm.offset_vel
+        if self._arm_chain is not None:
+            # the chain adds the tool's load itself, from the motion of the arm it models
+            inertia = (
+                self._inertial_wrench_world()[:, :3] if self._FT_TOOL_INERTIA else 0
+            )
+            self._arm_chain.integrate(
+                start_s=substep_idx * adm_dt,
+                duration_s=adm_dt,
+                prev_ref=prev_ref,
+                applied_dp=applied_dp,
+                contact_force=force - inertia,
+                extra_delay_s=self._tracking_lag_s - self._nominal_tracking_lag_s,
+            )
+            if substep_idx == n_adm - 1:
+                self._arm_chain.finish_segment(applied_dp)
+            target_pos = self._arm_chain.position_target(adm_dt)
+            velocity_ff = self._arm_chain.vel
+        elif adm.params.humble_spring:
             tracking_error = pos - self._a1_commanded
             adm.step_spring(force, adm_dt, tracking_error)
             self._a1_commanded = (
@@ -580,7 +617,7 @@ class GenesisManipulator(BaseManipulator):
         pose_error = th.cat(
             [target_pos - pos, quat_to_rotvec_error(target_quat, quat)], dim=-1
         )
-        feedforward = th.cat([lin_vel + adm.offset_vel, rot_vel], dim=-1)
+        feedforward = th.cat([velocity_ff, rot_vel], dim=-1)
         q_pos = self._robot_entity.get_qpos()
         arm = self._arm_dof_idx
         dq_pos, dq_vel = self._velocity_ik_pair(pose_error, feedforward)
@@ -643,6 +680,8 @@ class GenesisManipulator(BaseManipulator):
         )
         adm.activate(pos, quat, force)
         self._a1_commanded[starting] = pos[starting]
+        if self._arm_chain is not None:
+            self._arm_chain.start(pos, starting)
         prev_ref = adm.ref_pos.clone()
         prev_ref_quat = adm.ref_quat.clone()
         clipped, applied_dp, applied_dr = adm.step_reference(
