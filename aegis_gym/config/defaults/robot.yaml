@@ -29,4 +29,5 @@ admittance_damping_ratio: 1.0
 admittance_filter_coefficient: 0.1
 admittance_tracking_lag_s: 0.055
 admittance_humble_spring: False
+admittance_max_tracking_error: 0.005
 admittance_substeps: 2

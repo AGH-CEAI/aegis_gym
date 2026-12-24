@@ -203,6 +203,7 @@ class GenesisManipulator(BaseManipulator):
                 max_spring_offset=cfg_robot.admittance_max_offset_lin,
                 max_step_change_lin=accel * policy_dt**2 if accel > 0.0 else None,
                 humble_spring=cfg_robot.admittance_humble_spring,
+                max_tracking_error=cfg_robot.admittance_max_tracking_error,
             ),
         )
         self._a1_commanded = th.zeros(num_envs, 3, device=self.device)

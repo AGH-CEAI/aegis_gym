@@ -36,5 +36,9 @@ class RobotCfg(BaseCfg):
     # Whether to feed clamped tracking error back into the spring (ROS 2 Humble quirk); off by default
     # so the lag model is not cancelled by a saturated free-space spring offset.
     admittance_humble_spring: bool = False
+    # Clamp of the tracking error fed back with `admittance_humble_spring` [m]. The error reaches
+    # ~10 mm at 0.2 m/s: 0.005 saturates, 0.010 with the spring on reproduces the free motion of 81
+    # recorded robot episodes within 1.1 mm RMS (5.2 mm with the spring off).
+    admittance_max_tracking_error: float = 0.005
     # Number of coupled admittance + physics substeps per policy step (must divide policy_dt / ctrl_dt)
     admittance_substeps: int = 2
