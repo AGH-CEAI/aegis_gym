@@ -31,3 +31,12 @@ admittance_tracking_lag_s: 0.055
 admittance_humble_spring: False
 admittance_max_tracking_error: 0.005
 admittance_substeps: 2
+# The simulated admittance chain fitted to the recorded motion of the robot (it overshoots); a config
+# stored before has no such entry and keeps the tracking lag model its policy was trained with.
+admittance_arm_chain: True
+admittance_joint_damping: 5.0
+admittance_arm_delay_s: 0.0200
+admittance_arm_bandwidth: 158.0
+admittance_arm_damping_ratio: 1.21
+admittance_tool_mass: 1.106
+admittance_observation_delay_s: 0.0247

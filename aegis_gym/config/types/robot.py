@@ -40,5 +40,15 @@ class RobotCfg(BaseCfg):
     # ~10 mm at 0.2 m/s: 0.005 saturates, 0.010 with the spring on reproduces the free motion of 81
     # recorded robot episodes within 1.1 mm RMS (5.2 mm with the spring off).
     admittance_max_tracking_error: float = 0.005
+    # The admittance chain identified on 81 recorded robot episodes, in place of the tracking lag and
+    # `admittance_humble_spring` (see `SimArmChain`); the defaults below are the identified values.
+    admittance_arm_chain: bool = False
+    admittance_joint_damping: float = 5.0  # [1/s], `joint_damping` of admittance.yaml
+    admittance_arm_delay_s: float = 0.0200
+    admittance_arm_bandwidth: float = 158.0  # [rad/s]
+    admittance_arm_damping_ratio: float = 1.21
+    admittance_tool_mass: float = 1.106  # [kg], felt by the admittance as -m a
+    # The motion of the reference that the observed state has seen since the step was sent [s]
+    admittance_observation_delay_s: float = 0.0247
     # Number of coupled admittance + physics substeps per policy step (must divide policy_dt / ctrl_dt)
     admittance_substeps: int = 2

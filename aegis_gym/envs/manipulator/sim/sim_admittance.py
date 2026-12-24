@@ -233,3 +233,122 @@ class SimAdmittance:
 
     def target_pos(self) -> th.Tensor:
         return self.ref_pos + self.offset
+
+
+@dataclass(frozen=True)
+class ArmChainParams:
+    delay_s: float
+    bandwidth: float  # [rad/s]
+    damping_ratio: float
+    tool_mass: float  # [kg]
+    observation_delay_s: float
+    joint_damping: float  # [1/s]
+
+
+class SimArmChain:
+    """
+    The admittance spring closed over the arm's own response, integrated at the controller rate:
+
+        reference segment -> M o'' + (D + M joint_damping) o' + K (p - ref) = F -> command ref + o
+        -> the arm (a delay and a second-order response) -> the measured position p
+
+    F is the contact force plus the load of the tool, -m p''. As in ROS 2 Humble the spring acts
+    on the measured position, so it integrates the tracking error; that makes the arm overshoot.
+    Fitted to 67 recorded episodes of the robot; replaying their actions open loop for 15 s the simulated
+    TCP stays within 0.50 mm RMS (0.49 mm in the 14 episodes of a held-out session, 5.1 mm with the
+    tracking lag model). Free motion only: the response in contact follows from the same K, D and M.
+    """
+
+    _PD_STEP_S = 0.004  # the physics step of the PD
+    _PD_ACC_ERROR_S2 = 4.3e-5  # position error of the simulated arm per acceleration
+
+    def __init__(
+        self,
+        admittance: SimAdmittance,
+        params: ArmChainParams,
+        policy_dt: float,
+        max_extra_delay_s: float = 0.05,
+    ):
+        self._adm = admittance
+        self._p = params
+        self._policy_dt = policy_dt
+        self._h = admittance.params.controller_dt
+        num_envs, device = admittance.offset.shape[0], admittance.offset.device
+        self.pos = th.zeros(num_envs, 3, device=device)
+        self.vel = th.zeros(num_envs, 3, device=device)
+        self._acc = th.zeros(num_envs, 3, device=device)
+        length = math.ceil((params.delay_s + max_extra_delay_s) / self._h) + 2
+        self._commands = th.zeros(num_envs, length, 3, device=device)  # newest first
+        self._last_dp = th.zeros(num_envs, 3, device=device)
+
+    def start(self, pos: th.Tensor, mask: th.Tensor) -> None:
+        """The arm at rest at `pos` [num_envs, 3] in the envs of `mask` [num_envs]."""
+        self.pos[mask] = pos[mask]
+        self.vel[mask] = 0.0
+        self._acc[mask] = 0.0
+        self._commands[mask] = pos[mask].unsqueeze(1)
+        self._last_dp[mask] = 0.0
+
+    def position_target(self, hold_s: float) -> th.Tensor:
+        """
+        [num_envs, 3] the position target that brings the simulated arm to `pos` after `hold_s`. The PD
+        with the velocity feedforward passes a held target halfway through the hold.
+        """
+        return (
+            self.pos
+            - 0.5 * (hold_s + self._PD_STEP_S) * self.vel
+            - self._PD_ACC_ERROR_S2 * self._acc
+        )
+
+    def finish_segment(self, applied_dp: th.Tensor) -> None:
+        self._last_dp = applied_dp.clone()
+
+    def integrate(
+        self,
+        start_s: float,
+        duration_s: float,
+        prev_ref: th.Tensor,
+        applied_dp: th.Tensor,
+        contact_force: th.Tensor,
+        extra_delay_s: th.Tensor,
+    ) -> None:
+        """
+        Advances the chain over `duration_s` from `start_s` of the policy step, whose reference moves
+        from `prev_ref` by `applied_dp`, all [num_envs, 3]; `extra_delay_s` [num_envs, 1].
+        """
+        adm, p, h = self._adm, self._p, self._h
+        alpha = adm.params.filter_coefficient
+        delay = ((p.delay_s + extra_delay_s) / h).clamp(
+            min=0.0, max=self._commands.shape[1] - 2
+        )
+        newer = delay.floor()
+        weight = delay - newer
+        newer = newer.long().unsqueeze(-1).expand(-1, -1, 3)
+        # the step's end is the observation, so its beginning still belongs to the last segment
+        start_s = start_s + p.observation_delay_s - self._policy_dt
+        for i in range(round(duration_s / h)):
+            share = (start_s + i * h) / self._policy_dt
+            ref = prev_ref + share * (applied_dp if share >= 0.0 else self._last_dp)
+            force = contact_force - p.tool_mass * self._acc
+            adm.force = adm.force + alpha * (force - adm.force)
+            offset_acc = (
+                adm.force
+                - adm.damping * adm.offset_vel
+                - adm.stiffness * (self.pos - ref)
+            ) / adm.mass - p.joint_damping * adm.offset_vel
+            adm.offset_vel = adm.offset_vel + h * offset_acc
+            adm.offset = adm.offset + h * adm.offset_vel
+            adm._limit_offset()
+
+            self._commands = th.cat(
+                [(ref + adm.offset).unsqueeze(1), self._commands[:, :-1]], dim=1
+            )
+            command = (1.0 - weight) * self._commands.gather(1, newer).squeeze(
+                1
+            ) + weight * self._commands.gather(1, newer + 1).squeeze(1)
+            self._acc = (
+                p.bandwidth**2 * (command - self.pos)
+                - 2.0 * p.damping_ratio * p.bandwidth * self.vel
+            )
+            self.vel = self.vel + h * self._acc
+            self.pos = self.pos + h * self.vel
