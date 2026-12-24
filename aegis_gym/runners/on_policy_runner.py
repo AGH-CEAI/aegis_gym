@@ -28,10 +28,11 @@ class OnPolicyRunner(BasePolicyRunner):
         for key in ("readout_cfg", "fusion_cfg", "world_model_cfg"):
             if rsl_rl_cfg["actor"].get(key) is None:
                 rsl_rl_cfg["actor"].pop(key, None)  # only the readout models take them
-        if rsl_rl_cfg["algorithm"].get("world_model") is None:
-            rsl_rl_cfg["algorithm"].pop(
-                "world_model", None
-            )  # only WorldModelPPO takes it
+        for key in ("world_model", "lr_decay"):
+            if rsl_rl_cfg["algorithm"].get(key) is None:
+                rsl_rl_cfg["algorithm"].pop(
+                    key, None
+                )  # only WorldModelPPO / LRDecayPPO take them
         log_dir = cfg.logger_cfg.local_log_dir
         self.runner = RslRlOnPolicyRunner(
             env=env,

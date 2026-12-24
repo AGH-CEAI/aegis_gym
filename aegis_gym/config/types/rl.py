@@ -25,6 +25,9 @@ class AlgorithmCfg(BaseCfg):
     # `class_name: "aegis_gym.runners.mvdeepmdp:WorldModelPPO"`: the MVDeepMDP world model's loss weights and
     # optimizer (see the class). None: the other algorithms.
     world_model: dict | None = None
+    # `class_name: "aegis_gym.runners.lr_decay:LRDecayPPO"`: `start_iter`, `end_iter` and `final_lr` of the linear
+    # decay. None: the other algorithms.
+    lr_decay: dict | None = None
 
 
 @dataclass(slots=True)
