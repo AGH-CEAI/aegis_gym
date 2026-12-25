@@ -1,3 +1,4 @@
+import copy
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -167,6 +168,94 @@ def test_policy_chunk_actions_equal_the_steps_after_the_burn_in(memory):
 
     assert chunk.shape == (num_steps - burn_in, NUM_ENVS, 2)
     assert th.allclose(chunk, th.stack(stepped)[burn_in:], atol=1e-5)
+
+
+def _checkpoint_runner(policy: Policy) -> BehaviorCloningRunner:
+    runner = object.__new__(BehaviorCloningRunner)
+    runner.device = CPU
+    runner.cfg_train = SimpleNamespace(ema_decay=0.9)
+    runner._policy = policy
+    runner._ema_policy = copy.deepcopy(policy)
+    runner._ema_steps = 0
+    runner._optimizer = th.optim.Adam(policy.parameters(), lr=1e-3)
+    runner._current_iter = 7
+    runner._best_model_score = (0.5, 1.0)
+    runner._best_model_iter = 7
+    return runner
+
+
+def _train_step(runner: BehaviorCloningRunner, rgb, state, starts) -> None:
+    policy = runner._policy
+    actions, latent = policy.sequence(
+        rgb, state, starts, burn_in=1, return_latents=True
+    )
+    loss = actions.square().mean() + policy.latent_pose_head(latent).square().mean()
+    runner._optimizer.zero_grad()
+    loss.backward()
+    runner._optimizer.step()
+
+
+def test_memoryless_checkpoint_continues_with_a_residual_memory(tmp_path):
+    pytest.importorskip("enc_mem_dec")
+    rgb, state = th.rand(5, NUM_ENVS, 9, 16, 16), th.rand(5, NUM_ENVS, 4)
+    starts = th.zeros(5, NUM_ENVS, dtype=th.bool)
+    old = _checkpoint_runner(_policy(1.0, type="identity"))
+    _train_step(old, rgb, state, starts)
+    old._ema_policy.load_state_dict(old._policy.state_dict())
+    old.save(tmp_path / "checkpoint_7.pt")
+
+    gru = {"type": "gru", "hidden_dim": 8, "residual": True}
+    new = _checkpoint_runner(_policy(1.0, **gru))
+    new._warn_on_config_mismatch = lambda cfg: None
+    new.load(tmp_path / "checkpoint_7.pt")
+    with th.no_grad():
+        expected = old._policy.sequence(rgb, state, starts, burn_in=1)
+        for policy in (new._policy, new._ema_policy):
+            actions = policy.sequence(rgb, state, starts, burn_in=1)
+            assert th.allclose(actions, expected, atol=1e-6)
+
+    # the moments follow their weights, the memory has none yet
+    old_moments = {
+        name: old._optimizer.state[p]["exp_avg"]
+        for name, p in old._policy.named_parameters()
+        if p in old._optimizer.state
+    }
+    for name, p in new._policy.named_parameters():
+        if name.startswith("memory."):
+            assert p not in new._optimizer.state
+        elif name in old_moments:
+            moment = new._optimizer.state[p]["exp_avg"]
+            assert moment.shape == p.shape
+            assert th.equal(
+                moment[..., -old_moments[name].shape[-1] :], old_moments[name]
+            )
+
+    # the first step trains the heads' weights of the memory, the next one the memory
+    before = copy.deepcopy(new._policy.state_dict())
+    for _ in range(2):
+        _train_step(new, rgb, state, starts)
+    assert new._policy.action_head[0].weight[:, :8].abs().sum() > 0
+    after = new._policy.state_dict()
+    assert any(
+        not th.equal(after[k], before[k]) for k in after if k.startswith("memory.")
+    )
+
+    # its own checkpoint loads as it is
+    new.save(tmp_path / "checkpoint_8.pt")
+    again = _checkpoint_runner(_policy(1.0, **gru))
+    again._warn_on_config_mismatch = lambda cfg: None
+    again.load(tmp_path / "checkpoint_8.pt")
+    for k, v in again._policy.state_dict().items():
+        assert th.equal(v, after[k])
+
+
+def test_memory_without_the_residual_is_not_added_to_a_checkpoint(tmp_path):
+    pytest.importorskip("enc_mem_dec")
+    old = _checkpoint_runner(_policy(type="identity"))
+    old.save(tmp_path / "checkpoint_7.pt")
+    new = _checkpoint_runner(_policy(type="gru", hidden_dim=8))
+    with pytest.raises(ValueError, match="residual"):
+        new.load(tmp_path / "checkpoint_7.pt")
 
 
 class _RecordingMemoryStudent:

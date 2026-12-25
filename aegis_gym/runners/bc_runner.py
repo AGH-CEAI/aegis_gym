@@ -41,6 +41,60 @@ from .bc_policy import (
 from .writer_cfg import resolve_log_writer_cfg
 
 
+def add_memory_to_checkpoint(
+    checkpoint: dict[str, Any], policy: Policy
+) -> dict[str, Any]:
+    """
+    The checkpoint of a memoryless student as one of `policy`, the same student with a residual memory.
+
+    The heads read the memory's output concatenated before the features (`ResidualMemory`), so their
+    first layers get zero weights for it: the student acts as before until the training uses the memory.
+    The memory keeps its initial weights; the optimizer's moments are kept for the old weights (zeros
+    for the added ones).
+    """
+    if not policy._cfg.memory.residual:
+        raise ValueError("Adding a memory to a checkpoint needs memory.residual")
+    new_state = policy.state_dict()
+    memory_dim = policy.memory.output_dim - policy.memory.input_dim
+
+    def widen(name: str, old: th.Tensor) -> th.Tensor:
+        shape = new_state[name].shape
+        if old.shape == shape:
+            return old
+        if old.dim() != 2 or shape != (old.shape[0], old.shape[1] + memory_dim):
+            raise ValueError(
+                f"Can't add the memory to '{name}': {tuple(old.shape)} -> {tuple(shape)} "
+                "(the rest of the student has to be unchanged)"
+            )
+        return F.pad(old, (memory_dim, 0))
+
+    converted = dict(checkpoint)
+    memory_weights = {k: v for k, v in new_state.items() if k.startswith("memory.")}
+    for key in ("model_state_dict", "raw_model_state_dict"):
+        if key in checkpoint:
+            old_weights = {k: widen(k, v) for k, v in checkpoint[key].items()}
+            converted[key] = old_weights | memory_weights
+
+    optimizer = checkpoint["optimizer_state_dict"]
+    names = [name for name, _ in policy.named_parameters()]
+    old_names = [name for name in names if not name.startswith("memory.")]
+    (group,) = optimizer["param_groups"]
+    if len(group["params"]) != len(old_names):
+        raise ValueError("The optimizer's parameters don't match the student's")
+    moments = {}
+    for old_index, name in zip(group["params"], old_names, strict=True):
+        if old_index in optimizer["state"]:
+            moments[names.index(name)] = {
+                key: widen(name, value) if value.dim() > 0 else value
+                for key, value in optimizer["state"][old_index].items()
+            }
+    converted["optimizer_state_dict"] = {
+        "state": moments,
+        "param_groups": [{**group, "params": list(range(len(names)))}],
+    }
+    return converted
+
+
 class BehaviorCloningRunner(BasePolicyRunner):
     """Multi-task behavior cloning with action prediction and object pose estimation"""
 
@@ -1241,8 +1295,21 @@ class BehaviorCloningRunner(BasePolicyRunner):
         print(f"Model saved to {path}")
 
     def load(self, path: Path) -> None:
-        """Load model checkpoint."""
+        """
+        Load model checkpoint. A memoryless student's one also starts the training of the same student
+        with a residual memory (see `add_memory_to_checkpoint`).
+        """
         checkpoint = th.load(path, map_location=self.device, weights_only=False)
+        has_memory_weights = any(
+            name.startswith("memory.") for name in self._policy.state_dict()
+        )
+        if has_memory_weights and not any(
+            name.startswith("memory.") for name in checkpoint["model_state_dict"]
+        ):
+            get_logger("BCRunner").warning(
+                f"No memory in {path}: added to the student with its initial weights"
+            )
+            checkpoint = add_memory_to_checkpoint(checkpoint, self._policy)
         ema_policy = getattr(self, "_ema_policy", None)
         if ema_policy is not None:
             ema_policy.load_state_dict(checkpoint["model_state_dict"])
