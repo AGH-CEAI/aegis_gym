@@ -2,7 +2,8 @@
 Fine-tunes a goal estimator on the scene camera's frames recorded on the robot (the `images` of the
 `ep_<N>.npz` files, [T, 9, 64, 64] uint8, the scene camera first), with the red marker moved to random goals
 (`GoalMarkerPaste`). No labels are needed. The marker at one known place would teach the network a constant.
-Runs on the CPU in a few minutes.
+Runs on the CPU in a few minutes. With `--simulated` (the artifact `frames` of the estimator's training task) half
+of every batch is simulated, so the simulation's randomized appearances aren't forgotten.
 
 The `--held-out` recordings aren't trained on: they are left as recorded, with the marker where it lay
 (`--marker`), and the error of the latched goal is reported before and after.
@@ -111,8 +112,13 @@ def finetune(
     goals: th.Tensor,
     epochs: int,
     batch_size: int,
+    simulated: tuple[th.Tensor, th.Tensor] | None = None,
 ) -> None:
+    """`simulated`: images and goals making half of every batch, already augmented by the simulation."""
     targets = goal_target(goals)
+    if simulated is not None:
+        batch_size //= 2
+        simulated_images, simulated_targets = simulated[0], goal_target(simulated[1])
     num_batches = len(images) // batch_size
     optimizer = th.optim.AdamW(estimator.parameters(), lr=1e-4, weight_decay=1e-4)
     schedule = th.optim.lr_scheduler.OneCycleLR(
@@ -124,8 +130,14 @@ def finetune(
         total = 0.0
         for i in range(num_batches):
             batch = order[i * batch_size : (i + 1) * batch_size]
-            mean, log_var = estimator(photometric_jitter(images[batch].float() / 255))
-            loss = goal_estimation_loss(mean, log_var, targets[batch])
+            inputs = photometric_jitter(images[batch].float() / 255)
+            target = targets[batch]
+            if simulated is not None:
+                extra = th.randint(len(simulated_images), (batch_size,))
+                inputs = th.cat([inputs, simulated_images[extra].float() / 255])
+                target = th.cat([target, simulated_targets[extra]])
+            mean, log_var = estimator(inputs)
+            loss = goal_estimation_loss(mean, log_var, target)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             th.nn.utils.clip_grad_norm_(estimator.parameters(), 1.0)
@@ -168,6 +180,7 @@ def main() -> None:
     p.add_argument("--recordings", nargs="+", required=True, help="folders (globs)")
     p.add_argument("--held-out", nargs="*", default=[], help="folders (globs)")
     p.add_argument("--marker", nargs=3, type=float, help="x y [m] yaw [deg]")
+    p.add_argument("--simulated", type=Path, help="npz with `images` and `goals`")
     p.add_argument("--stride", type=int, default=12)
     p.add_argument("--goals-per-frame", type=int, default=3)
     p.add_argument("--epochs", type=int, default=12)
@@ -198,7 +211,11 @@ def main() -> None:
         paths, opts.stride, opts.goals_per_frame, np.random.default_rng(opts.seed)
     )
     logger.info(f"{len(images)} images from {len(paths)} recordings")
-    finetune(estimator, images, goals, opts.epochs, opts.batch_size)
+    simulated = None
+    if opts.simulated:
+        with np.load(opts.simulated) as data:
+            simulated = (th.as_tensor(data["images"]), th.as_tensor(data["goals"]))
+    finetune(estimator, images, goals, opts.epochs, opts.batch_size, simulated)
     report("After")
     estimator.save(opts.out)
     logger.info(f"Saved {opts.out}")

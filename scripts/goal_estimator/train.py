@@ -17,6 +17,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
 import torch as th
 
 from aegis_gym.aux.logging import get_logger, setup_logger
@@ -62,6 +63,12 @@ def extra_args(p) -> None:
     )
     p.add_argument("--train-epochs", type=int, default=40)
     p.add_argument("--train-batch-size", type=int, default=256)
+    p.add_argument(
+        "--save-frames",
+        type=int,
+        default=20000,
+        help="random training images kept as the artifact `frames` (0: none), for `finetune_real --simulated`",
+    )
 
 
 @th.no_grad()
@@ -200,12 +207,20 @@ def main() -> None:
     images = th.cat([r.images.flatten(0, 1) for r in recorded])
     goals = th.cat([r.goals.flatten(0, 1) for r in recorded])
     logger.info(f"Training on {len(images)} images")
+    log_dir = Path(cfg.logger_cfg.local_log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    if opts.save_frames > 0:
+        kept = th.randperm(len(images), device="cpu")[: opts.save_frames]
+        frames_path = log_dir / "goal_frames.npz"
+        np.savez_compressed(
+            frames_path, images=images[kept].numpy(), goals=goals[kept].numpy()
+        )
+        task.upload_artifact("frames", frames_path, wait_on_upload=True)
     estimator = train_estimator(
         images, goals, opts.train_epochs, opts.train_batch_size, device
     )
 
-    path = Path(cfg.logger_cfg.local_log_dir) / "goal_estimator.pt"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = log_dir / "goal_estimator.pt"
     estimator.save(path)
     task.upload_artifact(GOAL_ESTIMATOR_ARTIFACT, path)
 
