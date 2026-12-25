@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Goal estimator for the randomized goals (`aegis_gym/runners/goal_estimator.py`): a network reads the goal's planar pose with its uncertainty from the scene camera and a latch (a Kalman filter of a constant state) fuses the estimates over the episode, standing in for the privileged `goal_pose` input of a BC student. Trained by `scripts/goal_estimator/train.py` (ClearML artifact `goal_estimator`), evaluated with `eval.py --evaluate-checkpoints --eval-goal-estimator <task id>` (`policy_eval_final_*_goal_estimated`).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) - Configurable simulated admittance parameters in `robot.yaml` / `RobotCfg` (`admittance_mass`, `admittance_stiffness`, `admittance_damping_ratio`, `admittance_filter_coefficient`, `admittance_tracking_lag_s`, `admittance_humble_spring`, `admittance_substeps`) and per-env admittance compliance & tracking-lag domain randomization (`dr.admittance`).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) - Dynamic F/T sensor disturbance domain randomization (`dr.ft_sensor_dynamics`: viscous drag, position-dependent cable stiffness, correlated motion noise) and per-env dynamic object friction & mass randomization (`dr.object_physics`, e.g. Push-T tee).
 - [PR-197](https://github.com/AGH-CEAI/aegis_gym/pull/197) - Optional cosine learning-rate decay with positive floor in `BehaviorCloningRunner` (`bc.lr_schedule: constant | cosine`, `bc.min_learning_rate`).
@@ -35,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 ### Fixed
 
+- The first camera image after `reset()` and `reset_seeded()` showed the previous episode (Genesis renders once per simulation step): the cameras are rendered anew.
 - The simulated admittance moves like the real robot (`robot.admittance_arm_chain`): the spring is closed over the arm's response and has the controller's `joint_damping`, fitted to 67 recorded episodes. Replaying the recorded actions the TCP stays within 0.5 mm RMS (was 5.2 mm: the robot overshoots, the tracking lag model damped the motion). A config stored before keeps the old model.
 - The simulated scene camera matches the real one (`env.scene_camera`: pose and field of view fitted to a photo of the arm): it was 27 px off on average in the 704 x 704 image, the objects on the table by ~25 mm. `null`, or a config stored before, keeps the nominal URDF camera.
 - The simulated table is 0.90 m wide as the real one (was 0.84 m); it also moves the table edges of `tee_off_table`.

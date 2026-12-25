@@ -75,6 +75,8 @@ class GenesisScene(BaseScene):
         self._cameras: dict[CameraName, Camera] = {}
         self._mask_labels: th.Tensor | None = None  # see `enable_object_masks()`
         self._object_masks: dict[CameraName, th.Tensor] = {}
+        # the cameras to render anew without a simulation step, see `invalidate_images()`
+        self._stale_cameras: set[CameraName] = set()
         self._object_colors: th.Tensor | None = (
             None  # [N, 3], see `enable_object_masks()`
         )
@@ -480,6 +482,11 @@ class GenesisScene(BaseScene):
         """[B, H, W] bool, the pixels of the `enable_object_masks()` entity in the last image of `camera`."""
         return self._object_masks.get(camera)
 
+    def invalidate_images(self) -> None:
+        # Genesis renders once per simulation step: after a reset without a step it would return the
+        # image from before the reset
+        self._stale_cameras = set(self._cameras)
+
     def observe_camera(self, camera: CameraName, modality: CameraModality) -> th.Tensor:
         if not modality == CameraModality.RGB:
             raise ValueError(
@@ -487,8 +494,13 @@ class GenesisScene(BaseScene):
             )
         with_masks = self._mask_labels is not None
         rgb, _, seg, _ = self._cameras[camera].render(
-            rgb=True, depth=False, segmentation=with_masks, normal=False
+            rgb=True,
+            depth=False,
+            segmentation=with_masks,
+            normal=False,
+            force_render=camera in self._stale_cameras,
         )
+        self._stale_cameras.discard(camera)
         if with_masks:
             seg = th.as_tensor(seg, device=self.device).long()
             seg = seg[..., 0] if seg.dim() == 4 else seg

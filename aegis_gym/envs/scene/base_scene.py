@@ -128,6 +128,9 @@ class BaseScene(ABC):
         self._update_state()
         self._log_state_to_plot_juggler()
 
+    def invalidate_images(self) -> None:
+        """The next image of every camera is rendered anew, although no simulation step was taken."""
+
     @abstractmethod
     def _update_state(self) -> None: ...
 

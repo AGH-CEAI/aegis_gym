@@ -218,6 +218,7 @@ class BaseEnv(VecEnv):
     def reset(self) -> ResetReturn:
         """Resets the environment. Derived from VecEnv. Needs the `_reset()` implementation."""
         self._obs_cache_clear()
+        self._scene.invalidate_images()
         return self._reset()
 
     @abstractmethod
@@ -235,6 +236,7 @@ class BaseEnv(VecEnv):
             raise ValueError(f"Got {len(seeds)} seeds for {len(envs_idx)} envs.")
         self._obs_cache_clear()
         self._reset_idx_seeded(envs_idx=envs_idx, seeds=seeds)
+        self._scene.invalidate_images()
         return self.get_observations()
 
     @property

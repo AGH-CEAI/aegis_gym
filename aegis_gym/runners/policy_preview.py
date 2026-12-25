@@ -23,6 +23,7 @@ from aegis_gym.envs import BaseEnv
 from aegis_gym.envs.wrappers import ObsPreviewEnvWrapper, innermost_env
 
 from .bc_policy import Policy
+from .goal_estimator import GOAL_POSE_STATE, GoalEstimator, LatchedGoalPose
 
 
 class InferencePolicy(Protocol):
@@ -283,7 +284,8 @@ class VisualBCPolicy(LatentPosePolicy):
     The BC student, acting on (camera images, `state_obs`), as a `LatentPosePolicy`. A student
     with a memory keeps its state between the calls, reset per env at the first step of an episode
     (`episode_length_buf == 0`, also after the seeded resets). `latent_pose` is in the student's
-    `latent_pose_frame` ("world" or "goal").
+    `latent_pose_frame` ("world" or "goal"). With a `goal_estimator` the state term `goal_pose` is read
+    from the scene camera and latched over the episode, the true goal isn't used.
     """
 
     def __init__(
@@ -292,7 +294,13 @@ class VisualBCPolicy(LatentPosePolicy):
         bc_policy: Policy,
         state_obs: list[str],
         augment_images: bool = False,
+        goal_estimator: GoalEstimator | None = None,
     ):
+        if goal_estimator is not None and GOAL_POSE_STATE not in state_obs:
+            raise ValueError(
+                f"The goal estimator replaces the state term `{GOAL_POSE_STATE}`, not in {state_obs}."
+            )
+        self._goal = LatchedGoalPose(goal_estimator) if goal_estimator else None
         self._image_source = env if augment_images else innermost_env(env)
         self._env = innermost_env(env)
         self._student = bc_policy
@@ -308,7 +316,7 @@ class VisualBCPolicy(LatentPosePolicy):
             modalities=IMAGE_MODALITIES
         )
         rgb = th.cat([images[m] for m in IMAGE_MODALITIES], dim=1).float()
-        state = self._env.get_state_obs(self._state_obs)
+        state = self._get_state(images)
         latent = None
         if self._has_memory:
             if self._memory_state is None:
@@ -330,6 +338,22 @@ class VisualBCPolicy(LatentPosePolicy):
             self.latent_pose = self._student.predict_latent_pose(latent)
         return actions
 
+    def _get_state(self, images: TensorDict) -> th.Tensor:
+        """The `state_obs`, with the goal read from the (augmented) scene image if there is an estimator."""
+        if self._goal is None:
+            return self._env.get_state_obs(self._state_obs)
+        goal = self._goal(
+            images[Modality.CAMERA_SCENE_RGB].float(),
+            episode_starts=self._env.episode_length_buf == 0,
+        )
+        return th.cat(
+            [
+                goal if name == GOAL_POSE_STATE else self._env.get_state_obs([name])
+                for name in self._state_obs
+            ],
+            dim=-1,
+        )
+
     def fusion_stats(self) -> dict[str, float]:
         """The student's gPoE statistics of the last step (`Policy.fusion_stats()`), {} without."""
         stats = getattr(self._student, "fusion_stats", None)
@@ -341,14 +365,19 @@ def make_visual_bc_policy(
     bc_policy: Policy,
     state_obs: list[str],
     augment_images: bool = False,
+    goal_estimator: GoalEstimator | None = None,
 ) -> VisualBCPolicy:
     """
     Adapts the BC student to the preview's call (`VisualBCPolicy`). The images come from the
     innermost env, or through the `env`'s wrappers with `augment_images` (e.g. the
-    `VisionAugEnvWrapper`).
+    `VisionAugEnvWrapper`). `goal_estimator`: reads the `goal_pose` state term from the images.
     """
     return VisualBCPolicy(
-        env=env, bc_policy=bc_policy, state_obs=state_obs, augment_images=augment_images
+        env=env,
+        bc_policy=bc_policy,
+        state_obs=state_obs,
+        augment_images=augment_images,
+        goal_estimator=goal_estimator,
     )
 
 

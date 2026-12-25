@@ -69,6 +69,7 @@ class LaunchArgs:
     eval_blackout_segment: str | None = None
     eval_tag: str | None = None
     eval_tee_color: str | None = None
+    eval_goal_estimator: str | None = None
 
     def get_raw_args(self) -> Any:
         return self._args_raw
@@ -333,6 +334,16 @@ def parse_arguments(
         ),
     )
     p.add_argument(
+        "--eval-goal-estimator",
+        default=None,
+        help=(
+            "With `--evaluate-checkpoints` of a BC student with the `goal_pose` state term: the ClearML "
+            "task of a goal estimator (`scripts.goal_estimator.train`). The student gets the goal read "
+            "from the scene camera and latched over the episode instead of the true one, reported as "
+            "`..._goal_estimated`."
+        ),
+    )
+    p.add_argument(
         "--eval-tag",
         default=None,
         help=(
@@ -401,4 +412,5 @@ def parse_arguments(
         eval_blackout_segment=args.eval_blackout_segment,
         eval_tag=args.eval_tag,
         eval_tee_color=args.eval_tee_color,
+        eval_goal_estimator=args.eval_goal_estimator,
     )

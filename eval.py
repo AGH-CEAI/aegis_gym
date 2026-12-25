@@ -32,6 +32,7 @@ from aegis_gym.config.types import (
 from aegis_gym.envs import BaseEnv
 from aegis_gym.envs.wrappers import ObsPreviewEnvWrapper, VisionAugEnvWrapper
 from aegis_gym.runners import BehaviorCloningRunner, OnPolicyRunner
+from aegis_gym.runners.goal_estimator import GOAL_ESTIMATOR_ARTIFACT, GoalEstimator
 from aegis_gym.runners.policy_preview import (
     InferencePolicy,
     PolicyPreviewRecorder,
@@ -234,6 +235,20 @@ def get_eval_target_task(args: LaunchArgs) -> Task:
     return task
 
 
+def load_goal_estimator(task_id: str, device: th.device) -> GoalEstimator:
+    """The goal estimator trained by the ClearML task (`scripts.goal_estimator.train`)."""
+    artifacts = Task.get_task(task_id=task_id).artifacts
+    if GOAL_ESTIMATOR_ARTIFACT not in artifacts:
+        raise FileNotFoundError(
+            f"The ClearML task {task_id} has no `{GOAL_ESTIMATOR_ARTIFACT}` artifact, available: "
+            f"{list(artifacts)}"
+        )
+    with without_clearml_load_binding():
+        return GoalEstimator.load(
+            Path(artifacts[GOAL_ESTIMATOR_ARTIFACT].get_local_copy()), device=device
+        )
+
+
 def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     """
     The success rate of the `target` task's best (`model_best`) and last checkpoint on the
@@ -277,6 +292,14 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
     if args.eval_tee_color:
         tee = f"tee_{parse_tee_color(args.eval_tee_color)[0]}"
         condition = f"{condition}_{tee}" if condition else tee
+    goal_estimator = None
+    if args.eval_goal_estimator:
+        if not is_bc:
+            raise ValueError("`--eval-goal-estimator` needs a BC student.")
+        goal_estimator = load_goal_estimator(
+            args.eval_goal_estimator, device=cfg.get_device()
+        )
+        condition = f"{condition}_goal_estimated" if condition else "goal_estimated"
     evaluator = create_policy_evaluator(
         env=env,
         cfg=cfg,
@@ -330,6 +353,7 @@ def evaluate_checkpoints(env: BaseEnv, cfg: ExpConfig, target: Task) -> None:
                 iteration=iteration,
                 titles=titles,
                 single_values=True,
+                goal_estimator=goal_estimator,
             )
         else:
             evaluator.evaluate(

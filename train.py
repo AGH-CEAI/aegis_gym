@@ -22,6 +22,7 @@ from aegis_gym.envs import BaseEnv, get_env_class
 from aegis_gym.envs.scene import GenesisScene, RosGrcpScene
 from aegis_gym.envs.wrappers import ObsPreviewEnvWrapper, VisionAugEnvWrapper
 from aegis_gym.runners import BasePolicyRunner, BehaviorCloningRunner, OnPolicyRunner
+from aegis_gym.runners.goal_estimator import GoalEstimator
 from aegis_gym.runners.policy_eval import PolicyEvaluator
 from aegis_gym.runners.policy_preview import (
     PolicyPreviewRecorder,
@@ -167,9 +168,13 @@ def evaluate_bc_student(
     student: th.nn.Module,
     cfg: ExpConfig,
     iteration: int,
+    goal_estimator: GoalEstimator | None = None,
     **evaluate_kwargs,
 ) -> dict[str, float]:
-    """Evaluates the BC `student` (in the eval mode, its training mode is restored afterwards)."""
+    """
+    Evaluates the BC `student` (in the eval mode, its training mode is restored afterwards), with a
+    `goal_estimator` on the goal read from the images.
+    """
     was_training = student.training
     student.eval()
     metrics = evaluator.evaluate(
@@ -178,6 +183,7 @@ def evaluate_bc_student(
             bc_policy=student,
             state_obs=cfg.bc_cfg.policy.state_obs,
             augment_images=evaluator.augments_images,
+            goal_estimator=goal_estimator,
         ),
         iteration=iteration,
         **evaluate_kwargs,
