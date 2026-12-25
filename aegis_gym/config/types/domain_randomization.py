@@ -225,6 +225,18 @@ class ObjectPhysicsDRCfg(ToggleCfg):
 
 
 @dataclass(slots=True, frozen=True)
+class GoalPoseErrorCfg(ToggleCfg):
+    """
+    An error of the student's `goal_pose` state term, constant within an episode, as of a goal estimated from the
+    camera and latched (`runners/goal_estimator.py`): the student learns to act on an imprecise goal. The
+    teacher, the reward and the seeded (evaluation) episodes keep the true goal.
+    """
+
+    position_std: float = 0.006  # [m] per axis
+    yaw_std_deg: float = 2.5
+
+
+@dataclass(slots=True, frozen=True)
 class DomainRandomizationCfg(ToggleCfg):
     debug_viewer: bool = False
 
@@ -246,3 +258,4 @@ class DomainRandomizationCfg(ToggleCfg):
     admittance: AdmittanceDRCfg = field(default_factory=AdmittanceDRCfg)
     object_physics: ObjectPhysicsDRCfg = field(default_factory=ObjectPhysicsDRCfg)
     object_color: ObjectColorCfg = field(default_factory=ObjectColorCfg)
+    goal_pose_error: GoalPoseErrorCfg = field(default_factory=GoalPoseErrorCfg)

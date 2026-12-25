@@ -129,3 +129,9 @@ object_color:
     # tee rendered grey (env `tee_render_color`); RGB in [0, 1], else uniform with 1 - palette_prob
     palette: []
     palette_prob: 1.0
+
+goal_pose_error:
+    enabled: False
+    # the student's `goal_pose` input off by a constant within the episode, as a goal estimated from the camera
+    position_std: 0.006  # [m] per axis
+    yaw_std_deg: 2.5

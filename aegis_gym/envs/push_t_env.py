@@ -366,8 +366,14 @@ class PushTEnv(BaseEnv):
         return planar_pose(pose[:, :2], quat_to_z_euler(pose[:, 3:]))
 
     def _observe_planar_goal_pose(self) -> th.Tensor:
-        """[N, 4] the goal in the world frame, (x, y, sin yaw, cos yaw)."""
-        return planar_pose(self.goal_pose[:, :2], self.goal_yaw)
+        """
+        [N, 4] the goal in the world frame, (x, y, sin yaw, cos yaw), with the episode's error of
+        `dr.goal_pose_error`.
+        """
+        return planar_pose(
+            self.goal_pose[:, :2] + self.goal_pose_error[:, :2],
+            self.goal_yaw + self.goal_pose_error[:, 2],
+        )
 
     def _observe_tee_contact(self) -> th.Tensor:
         """[N, 1] 1.0 while the robot touches the tee, else 0.0; privileged in sim (e.g. a label)."""
@@ -570,6 +576,8 @@ class PushTEnv(BaseEnv):
         self.goal_yaw = th.full(
             (self.num_envs,), self.goal_z_rot, device=self.device, dtype=th.float32
         )
+        # x, y [m], yaw [rad] of the student's goal, see `dr.goal_pose_error`
+        self.goal_pose_error = th.zeros(self.num_envs, 3, device=self.device)
         self.tcp_start_pose = th.tensor(
             [*self.tcp_start_xy, self.tcp_height, *self.tcp_quat],
             device=self.device,
@@ -669,8 +677,22 @@ class PushTEnv(BaseEnv):
             )
             self.episode_sums[key][envs_idx] = 0.0
 
+        self._draw_goal_pose_error(envs_idx, randomize=randomize_domain)
         if randomize_domain:
             self.apply_domain_randomization(envs_idx)
+
+    def _draw_goal_pose_error(self, envs_idx: th.Tensor, randomize: bool) -> None:
+        """The new episodes' error of the student's goal, none without `randomize` or `dr.goal_pose_error`."""
+        cfg = self._cfg_dr.goal_pose_error
+        if not (randomize and cfg.enabled):
+            self.goal_pose_error[envs_idx] = 0.0
+            return
+        std = th.tensor(
+            [cfg.position_std, cfg.position_std, math.radians(cfg.yaw_std_deg)],
+            device=self.device,
+        )
+        noise = th.randn(len(envs_idx), 3, device=self.device)
+        self.goal_pose_error[envs_idx] = std * noise
 
     def _randomize_goal(
         self, envs_idx: th.Tensor, seeds: Sequence[int] | None = None

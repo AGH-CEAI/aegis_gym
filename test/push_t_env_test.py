@@ -6,6 +6,7 @@ import pytest
 import torch as th
 from clearml.utilities.proxy_object import ProxyDictPreWrite
 
+from aegis_gym.config.types import DomainRandomizationCfg, GoalPoseErrorCfg
 from aegis_gym.envs import BaseEnv, PushTEnv, ReacherEnv
 from aegis_gym.envs.base_env import Modality
 from aegis_gym.envs.obs_history import ObsHistory
@@ -132,6 +133,8 @@ def test_push_t_reset_reports_the_ended_episodes_metrics():
     env._sample_tcp_start_poses = lambda tee_pose, seeded: th.zeros(len(tee_pose), 7)
     env.goal_rand_enabled = False
     env._is_domain_randomized = lambda: False
+    env._cfg_dr = DomainRandomizationCfg()
+    env.goal_pose_error = th.ones(NUM_ENVS, 3)
     env._get_random_tee_pose = lambda num_reset, seeds: th.zeros(num_reset, 7)
     env._tee_to_goal_pose_distance = lambda: th.zeros(NUM_ENVS)
     env._tcp_to_tee_footprint_distance = lambda: th.zeros(NUM_ENVS)
@@ -212,6 +215,7 @@ def _state_obs_env(env_cls: type = PushTEnv) -> BaseEnv:
     env.goal_pose = th.zeros(NUM_ENVS, 7)
     env.goal_pose[:, 0] = 0.47
     env.goal_yaw = th.zeros(NUM_ENVS)
+    env.goal_pose_error = th.zeros(NUM_ENVS, 3)
     env.get_observations = lambda: {"policy": th.full((NUM_ENVS, 3), 7.0)}
     return env
 
@@ -591,3 +595,30 @@ def test_the_contact_hysteresis_is_off_by_default():
         0,
         10,
     )
+
+
+def test_goal_pose_error_is_the_students_only_and_constant_in_an_episode():
+    n = 2000
+    env = object.__new__(PushTEnv)
+    env._scene, env.device, env.num_envs = _Scene(), th.device("cpu"), n
+    env.goal_pose = th.tensor([[0.47, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]]).repeat(n, 1)
+    env.goal_yaw = th.zeros(n)
+    env.goal_pose_error = th.zeros(n, 3)
+    env._cfg_dr = DomainRandomizationCfg(
+        goal_pose_error=GoalPoseErrorCfg(
+            enabled=True, position_std=0.006, yaw_std_deg=2.5
+        )
+    )
+    everyone = th.arange(n)
+    env._draw_goal_pose_error(everyone, randomize=True)
+    seen = env._observe_planar_goal_pose()
+    assert (seen[:, 0] - 0.47).std().item() == pytest.approx(0.006, rel=0.1)
+    yaw = th.rad2deg(th.atan2(seen[:, 2], seen[:, 3]))
+    assert yaw.std().item() == pytest.approx(2.5, rel=0.1)
+    assert th.equal(seen, env._observe_planar_goal_pose())
+    assert (env.goal_pose[:, 0] == env.goal_pose[0, 0]).all()
+    # only the reset envs draw anew; none in the seeded (evaluation) episodes
+    env._draw_goal_pose_error(th.arange(10), randomize=False)
+    again = env._observe_planar_goal_pose()
+    assert th.allclose(again[:10, :2], th.tensor([0.47, 0.0]))
+    assert th.equal(again[10:], seen[10:])
