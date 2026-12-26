@@ -29,6 +29,7 @@ from aegis_gym.envs import BaseEnv
 from aegis_gym.envs.wrappers import VisionAugEnvWrapper, innermost_env
 from aegis_gym.runners.bc_policy import goal_planar_pose
 from aegis_gym.runners.goal_estimator import (
+    GOAL_ESTIMATOR_ARCHITECTURES,
     GOAL_ESTIMATOR_ARTIFACT,
     GoalEstimator,
     GoalLatch,
@@ -45,6 +46,10 @@ logger = get_logger("goal_estimator")
 SHORT_STEPS = (0, 10, 25)
 LONG_STRIDE = 8
 EVAL_STRIDE = 3
+ARCHITECTURE_CHANNELS = {
+    "plain": (32, 64, 128, 128),
+    "residual": (48, 96, 192, 192),
+}
 
 
 class Rollout(NamedTuple):
@@ -63,6 +68,12 @@ def extra_args(p) -> None:
     )
     p.add_argument("--train-epochs", type=int, default=40)
     p.add_argument("--train-batch-size", type=int, default=256)
+    p.add_argument(
+        "--architecture",
+        choices=GOAL_ESTIMATOR_ARCHITECTURES,
+        default="residual",
+        help="of the network (residual: about half the error of plain, needs more GPU memory)",
+    )
     p.add_argument(
         "--save-frames",
         type=int,
@@ -96,10 +107,20 @@ def record(
 
 
 def train_estimator(
-    images: th.Tensor, goals: th.Tensor, epochs: int, batch_size: int, device: th.device
+    images: th.Tensor,
+    goals: th.Tensor,
+    epochs: int,
+    batch_size: int,
+    device: th.device,
+    architecture: str = "plain",
 ) -> GoalEstimator:
     height, width = images.shape[-2:]
-    estimator = GoalEstimator(image_resolution=(width, height)).to(device)
+    estimator = GoalEstimator(
+        image_resolution=(width, height),
+        channels=ARCHITECTURE_CHANNELS[architecture],
+        architecture=architecture,
+        target_mean=goal_target(goals).mean(dim=0).tolist(),
+    ).to(device)
     num_batches = len(images) // batch_size
     optimizer = th.optim.AdamW(estimator.parameters(), lr=1e-3, weight_decay=1e-4)
     schedule = th.optim.lr_scheduler.OneCycleLR(
@@ -217,7 +238,12 @@ def main() -> None:
         )
         task.upload_artifact("frames", frames_path, wait_on_upload=True)
     estimator = train_estimator(
-        images, goals, opts.train_epochs, opts.train_batch_size, device
+        images,
+        goals,
+        opts.train_epochs,
+        opts.train_batch_size,
+        device,
+        architecture=opts.architecture,
     )
 
     path = log_dir / "goal_estimator.pt"

@@ -72,6 +72,34 @@ def test_estimator_saves_and_loads(tmp_path):
         assert th.equal(expected, value)
 
 
+def test_residual_estimator_adds_its_target_mean_and_reloads(tmp_path):
+    images, mean = th.rand(3, 3, 32, 48), (4.7, 0.1, 0.0, 0.5)
+    settings = {"image_resolution": (48, 32), "channels": (4, 8, 8), "hidden_dim": 16}
+    th.manual_seed(0)
+    centred = GoalEstimator(**settings, architecture="residual", target_mean=mean)
+    th.manual_seed(0)
+    plain_output = GoalEstimator(**settings, architecture="residual").eval()(images)[0]
+    centred.eval()
+    assert th.allclose(centred(images)[0], plain_output + th.tensor(mean), atol=1e-6)
+    centred.save(tmp_path / "estimator.pt")
+    loaded = GoalEstimator.load(tmp_path / "estimator.pt")
+    assert loaded.config == centred.config
+    for a, b in zip(loaded(images), centred(images)):
+        assert th.equal(a, b)
+    with pytest.raises(ValueError, match="architecture"):
+        GoalEstimator(architecture="transformer")
+
+
+def test_a_checkpoint_from_before_the_architectures_loads(tmp_path):
+    estimator = GoalEstimator(image_resolution=(16, 16), channels=(4, 8)).eval()
+    old = {"image_resolution": (16, 16), "channels": (4, 8), "hidden_dim": 512}
+    state = {"config": old, "model_state_dict": estimator.state_dict()}
+    th.save(state, tmp_path / "old.pt")
+    image = th.rand(2, 3, 16, 16)
+    loaded = GoalEstimator.load(tmp_path / "old.pt")
+    assert th.equal(loaded(image)[0], estimator(image)[0])
+
+
 def test_loss_learns_the_goal_and_the_uncertainty():
     th.manual_seed(0)
     images = th.rand(256, 3, 16, 16)

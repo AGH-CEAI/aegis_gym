@@ -21,7 +21,9 @@ from .bc_policy import LATENT_POSE_XY_SCALE
 GOAL_POSE_DIM = 4  # x, y, sin yaw, cos yaw
 GOAL_POSE_STATE = "goal_pose"  # the state term it stands in for
 GOAL_ESTIMATOR_ARTIFACT = "goal_estimator"  # of its ClearML training task
+GOAL_ESTIMATOR_ARCHITECTURES = ("plain", "residual")
 _LOG_VAR_MIN, _LOG_VAR_MAX = -9.0, 3.0
+_RESIDUAL_MAP_CHANNELS = 64  # of the last feature map, before the flattening
 
 
 def goal_target(goal_poses: th.Tensor) -> th.Tensor:
@@ -46,25 +48,85 @@ def goal_estimation_loss(
     return F.smooth_l1_loss(mean, target, beta=0.1) + nll_weight * nll.mean()
 
 
+class _ResidualBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, stride: int):
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, 3, stride, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(),
+            nn.Conv2d(out_channels, out_channels, 3, 1, 1, bias=False),
+            nn.BatchNorm2d(out_channels),
+        )
+        self.skip = (
+            nn.Identity()
+            if in_channels == out_channels and stride == 1
+            else nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, 1, stride, bias=False),
+                nn.BatchNorm2d(out_channels),
+            )
+        )
+
+    def forward(self, x: th.Tensor) -> th.Tensor:
+        return F.relu(self.body(x) + self.skip(x))
+
+
 class GoalEstimator(nn.Module):
-    """A CNN of the scene camera's image: the goal's mean and log variance (see `goal_target()`)."""
+    """
+    A CNN of the scene camera's image: the goal's mean and log variance (see `goal_target()`).
+
+    `architecture` "plain": a strided convolution per entry of `channels`; "residual": the first of the
+    `channels` at the full resolution, then two residual blocks per entry, the second one strided. No
+    dropout: before a regression head it shifts the estimates in the evaluation mode. `target_mean`: the
+    mean target of the training set, added to the network's output (the goals lie ~5 dm from the origin).
+    """
 
     def __init__(
         self,
         image_resolution: tuple[int, int] = (64, 64),
         channels: Sequence[int] = (32, 64, 128, 128),
         hidden_dim: int = 512,
+        architecture: str = "plain",
+        target_mean: Sequence[float] | None = None,
     ):
         super().__init__()
+        if architecture not in GOAL_ESTIMATOR_ARCHITECTURES:
+            raise ValueError(
+                f"architecture '{architecture}' not in {GOAL_ESTIMATOR_ARCHITECTURES}"
+            )
         self.config: dict[str, Any] = {
             "image_resolution": tuple(image_resolution),
             "channels": tuple(channels),
             "hidden_dim": hidden_dim,
+            "architecture": architecture,
+            "target_mean": None if target_mean is None else tuple(target_mean),
         }
+        # part of the config, not of the weights: the older checkpoints have none
+        self.register_buffer(
+            "_target_mean",
+            th.tensor(target_mean or [0.0] * GOAL_POSE_DIM, dtype=th.float32),
+            persistent=False,
+        )
         width, height = image_resolution
         layers: list[nn.Module] = []
         in_channels = 3
-        for out_channels in channels:
+        if architecture == "residual":
+            in_channels = channels[0]
+            layers += [
+                nn.Conv2d(3, in_channels, 3, padding=1, bias=False),
+                nn.BatchNorm2d(in_channels),
+                nn.ReLU(),
+            ]
+            for out_channels in channels[1:]:
+                layers += [
+                    _ResidualBlock(in_channels, in_channels, stride=1),
+                    _ResidualBlock(in_channels, out_channels, stride=2),
+                ]
+                in_channels = out_channels
+                width, height = (width + 1) // 2, (height + 1) // 2
+            layers += [nn.Conv2d(in_channels, _RESIDUAL_MAP_CHANNELS, 1), nn.ReLU()]
+            in_channels = _RESIDUAL_MAP_CHANNELS
+        for out_channels in channels if architecture == "plain" else ():
             layers += [
                 nn.Conv2d(in_channels, out_channels, 3, stride=2, padding=1),
                 nn.BatchNorm2d(out_channels),
@@ -83,7 +145,7 @@ class GoalEstimator(nn.Module):
     def forward(self, images: th.Tensor) -> tuple[th.Tensor, th.Tensor]:
         """The means [N, 4] and log variances [N, 4] of the [N, 3, H, W] images in [0, 1]."""
         mean, log_var = self.net(images).split(GOAL_POSE_DIM, dim=-1)
-        return mean, log_var.clamp(_LOG_VAR_MIN, _LOG_VAR_MAX)
+        return mean + self._target_mean, log_var.clamp(_LOG_VAR_MIN, _LOG_VAR_MAX)
 
     def save(self, path: Path) -> None:
         th.save({"config": self.config, "model_state_dict": self.state_dict()}, path)
