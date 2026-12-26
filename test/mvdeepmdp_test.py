@@ -58,6 +58,35 @@ def test_actor_acts_on_the_fused_latent(fusion):
     assert actor.fusion.encoders.names == ["z_a", "z_b", "proprio"]
 
 
+def test_normalized_spatial_softmax_follows_the_rollout_statistics():
+    actor = FusionReadoutModel(
+        _obs(),
+        GROUPS,
+        "actor",
+        ACTIONS,
+        readout_cfg={
+            "class_name": "aegis_gym.runners.readout_model:NormalizedSpatialSoftmax"
+        },
+        fusion_cfg={"fusion": "concat", "feature_dim": 16, "state_hidden_dims": [32]},
+        hidden_dims=[32],
+        distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0},
+    )
+    obs = _obs(512)
+    for _ in range(3):
+        actor.update_normalization(obs)
+    readout = actor.fusion.encoders.encoders["z_a"].readout
+    pooled = readout(obs["z_a"].float())
+    assert pooled.shape == (512, 16)
+    raw = readout.softmax(obs["z_a"].float())
+    expected = (raw - raw.mean(0)) / (raw.std(0, unbiased=False) + 1e-2)
+    assert th.allclose(pooled, expected, atol=1e-3)
+    mean = readout.normalizer.mean
+    actor.eval()  # the statistics are fixed in the evaluation
+    actor.update_normalization(_obs())
+    assert th.equal(readout.normalizer.mean, mean)
+    assert "fusion.encoders.encoders.z_a.readout.normalizer._mean" in actor.state_dict()
+
+
 def test_detach_policy_keeps_the_ppo_gradient_off_the_encoders():
     actor = _actor(detach=True)
     actor(_obs()).sum().backward()

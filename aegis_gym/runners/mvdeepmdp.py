@@ -159,6 +159,14 @@ class FusionReadoutModel(MLPModel):
         latent = self.fuse(obs).latent
         return latent.detach() if self.detach_policy else latent
 
+    def update_normalization(self, obs: TensorDict) -> None:
+        super().update_normalization(obs)
+        for g in self._image_groups:
+            readout = self.fusion.encoders.encoders[g].readout
+            if hasattr(readout, "update_normalization"):
+                with th.no_grad():
+                    readout.update_normalization(obs[g].float())
+
     def world_model_parameters(self) -> list[nn.Parameter]:
         """The readouts, modality encoders, fusion and dynamics (not the action MLP)."""
         params = list(self.fusion.parameters())

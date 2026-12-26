@@ -8,7 +8,7 @@ with the 1D observation groups.
 
 import torch as th
 from rsl_rl.models import MLPModel, RNNModel
-from rsl_rl.modules import RNN
+from rsl_rl.modules import RNN, EmpiricalNormalization
 from rsl_rl.utils import resolve_callable
 from tensordict import TensorDict
 from torch import nn
@@ -144,6 +144,26 @@ class RecurrentReadoutModel(RNNModel):
 
     def as_onnx(self, verbose: bool) -> nn.Module:
         raise NotImplementedError("Export of RecurrentReadoutModel is not implemented")
+
+
+class NormalizedSpatialSoftmax(nn.Module):
+    """``enc_mem_dec``'s spatial softmax ``(B, D, h, w) -> (B, 2 * D)`` with the running normalization of its keypoints
+    (rsl_rl's observation normalizer), the readout without parameters that lost the zero-shot robustness in the VFFE
+    simulations: the contrast to ``AttentionPool``. ``FusionReadoutModel`` updates the statistics during the rollouts.
+    """
+
+    def __init__(self, channels: int, grid_hw: tuple[int, int]):
+        super().__init__()
+        from enc_mem_dec.readouts import SpatialSoftmax
+
+        self.softmax = SpatialSoftmax()
+        self.normalizer = EmpiricalNormalization(2 * channels)
+
+    def forward(self, x: th.Tensor) -> th.Tensor:
+        return self.normalizer(self.softmax(x))
+
+    def update_normalization(self, x: th.Tensor) -> None:
+        self.normalizer.update(self.softmax(x))
 
 
 def _build_readouts(
