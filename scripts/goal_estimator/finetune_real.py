@@ -2,7 +2,7 @@
 Fine-tunes a goal estimator on the scene camera's frames recorded on the robot (the `images` of the
 `ep_<N>.npz` files, [T, 9, 64, 64] uint8, the scene camera first), with the red marker moved to random goals
 (`GoalMarkerPaste`). No labels are needed. The marker at one known place would teach the network a constant.
-Runs on the CPU in a few minutes. With `--simulated` (the artifact `frames` of the estimator's training task) half
+Runs on the CPU in a few minutes (the residual network: on a GPU, `--device cuda`). With `--simulated` (the artifact `frames` of the estimator's training task) half
 of every batch is simulated, so the simulation's randomized appearances aren't forgotten.
 
 The `--held-out` recordings aren't trained on: they are left as recorded, with the marker where it lay
@@ -115,6 +115,7 @@ def finetune(
     simulated: tuple[th.Tensor, th.Tensor] | None = None,
 ) -> None:
     """`simulated`: images and goals making half of every batch, already augmented by the simulation."""
+    device = next(estimator.parameters()).device
     targets = goal_target(goals)
     if simulated is not None:
         batch_size //= 2
@@ -136,8 +137,8 @@ def finetune(
                 extra = th.randint(len(simulated_images), (batch_size,))
                 inputs = th.cat([inputs, simulated_images[extra].float() / 255])
                 target = th.cat([target, simulated_targets[extra]])
-            mean, log_var = estimator(inputs)
-            loss = goal_estimation_loss(mean, log_var, target)
+            mean, log_var = estimator(inputs.to(device))
+            loss = goal_estimation_loss(mean, log_var, target.to(device))
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             th.nn.utils.clip_grad_norm_(estimator.parameters(), 1.0)
@@ -153,6 +154,7 @@ def latched_errors(
     estimator: GoalEstimator, paths: list[Path], marker: list[float]
 ) -> tuple[th.Tensor, th.Tensor]:
     """The errors [mm], [deg] of the goal latched over each recording, those with the marker never seen left out."""
+    device = next(estimator.parameters()).device
     target = goal_target(th.tensor([[*marker[:2], math.radians(marker[2])]]))
     millimetres, degrees = [], []
     for path in paths:
@@ -163,7 +165,8 @@ def latched_errors(
             continue
         latch, never = GoalLatch(), th.tensor([False])
         for frame in th.as_tensor(frames).permute(0, 3, 1, 2):
-            goal = latch.update(*estimator(frame[None].float() / 255), never)
+            estimate = estimator(frame[None].to(device).float() / 255)
+            goal = latch.update(*(x.cpu() for x in estimate), never)
         position, yaw = goal_errors(goal, target)
         millimetres.append(1000 * position)
         degrees.append(th.rad2deg(yaw))
@@ -186,6 +189,7 @@ def main() -> None:
     p.add_argument("--epochs", type=int, default=12)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default="cpu", help="the residual network needs a GPU")
     opts = p.parse_args()
     if opts.held_out and opts.marker is None:
         p.error("--held-out needs the --marker's place")
@@ -195,7 +199,7 @@ def main() -> None:
     if not paths:
         raise FileNotFoundError(f"No ep_*.npz in {opts.recordings}")
     th.manual_seed(opts.seed)
-    estimator = GoalEstimator.load(opts.estimator)
+    estimator = GoalEstimator.load(opts.estimator, device=opts.device)
 
     def report(when: str) -> None:
         if not held_out:
