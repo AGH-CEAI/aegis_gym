@@ -36,5 +36,15 @@ class RobotCfg(BaseCfg):
     # Whether to feed clamped tracking error back into the spring (ROS 2 Humble quirk); off by default
     # so the lag model is not cancelled by a saturated free-space spring offset.
     admittance_humble_spring: bool = False
+    # The admittance chain identified on 81 recorded robot episodes, in place of the tracking lag and
+    # `admittance_humble_spring` (see `SimArmChain`); the defaults below are the identified values.
+    admittance_arm_chain: bool = False
+    admittance_joint_damping: float = 5.0  # [1/s], `joint_damping` of admittance.yaml
+    admittance_arm_delay_s: float = 0.0200
+    admittance_arm_bandwidth: float = 158.0  # [rad/s]
+    admittance_arm_damping_ratio: float = 1.21
+    admittance_tool_mass: float = 1.106  # [kg], felt by the admittance as -m a
+    # The motion of the reference that the observed state has seen since the step was sent [s]
+    admittance_observation_delay_s: float = 0.0247
     # Number of coupled admittance + physics substeps per policy step (must divide policy_dt / ctrl_dt)
     admittance_substeps: int = 2
