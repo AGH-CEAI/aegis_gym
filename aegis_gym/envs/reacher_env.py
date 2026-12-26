@@ -35,6 +35,10 @@ class ReacherEnv(BaseEnv):
             Modality.CAMERA_TOOL_LEFT_RGB: self._observe_camera_tool_left,
             Modality.CAMERA_TOOL_RIGHT_RGB: self._observe_camera_tool_right,
         }
+        if cfg.env_cfg.front_camera is not None:
+            self._observation_fns[Modality.CAMERA_FRONT_RGB] = (
+                self._observe_camera_front
+            )
 
         self._setup_scene(cfg=cfg)
         self._scene.build()
@@ -52,6 +56,9 @@ class ReacherEnv(BaseEnv):
 
     def _observe_camera_scene(self) -> th.Tensor:
         return self.manipulator.get_camera_image(camera=CameraName.CAMERA_SCENE)
+
+    def _observe_camera_front(self) -> th.Tensor:
+        return self.manipulator.get_camera_image(camera=CameraName.CAMERA_FRONT)
 
     def _observe_camera_tool_left(self) -> th.Tensor:
         return self.manipulator.get_camera_image(camera=CameraName.CAMERA_TOOL_LEFT)

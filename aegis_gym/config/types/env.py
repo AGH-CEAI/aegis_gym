@@ -37,3 +37,5 @@ class EnvCfg(BaseCfg):
     # None: the nominal URDF pose and 38 deg, as in the runs before the calibration (their stored
     # configs have no such entry, so their policies are still evaluated with the camera they know)
     scene_camera: SceneCameraCfg | None = None
+    # An additional static camera that looks at the table and the robot from the front. None: no such camera
+    front_camera: SceneCameraCfg | None = None

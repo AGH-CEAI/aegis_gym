@@ -122,7 +122,9 @@ def test_three_cameras_by_default_and_rendered_only_when_configured():
     env = ReacherVffeEnv.__new__(ReacherVffeEnv)
     env._scene = None
     env._set_cameras(["scene", "tool_left", "tool_right"])
-    assert set(CAMERA_MODALITIES.values()) <= env.DEFAULT_MODALITIES
+    front = {Modality.CAMERA_FRONT_RGB}
+    assert set(CAMERA_MODALITIES.values()) - front <= env.DEFAULT_MODALITIES
+    assert not front & env.DEFAULT_MODALITIES
     env._set_cameras(["scene"])
     assert Modality.CAMERA_TOOL_LEFT_RGB not in env.DEFAULT_MODALITIES
     with pytest.raises(ValueError):

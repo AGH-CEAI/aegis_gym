@@ -7,7 +7,7 @@ needed on the real robot). The same camera model runs in simulation and on the r
 the RGB frame through the gRPC bridge), so the policy is deployed unchanged. The encoder is frozen and runs under
 ``inference_mode``; ``env_specific_dict["camera_encoder"]`` configures it:
 
-* ``cameras``: subset of ``scene``, ``tool_left``, ``tool_right``. One encoder (frozen, shared) for all of them.
+* ``cameras``: subset of ``scene``, ``front`` (needs ``env.front_camera``), ``tool_left``, ``tool_right``. One encoder (frozen, shared) for all of them.
 * ``backbone``: torchvision ResNet name (``resnet18``) truncated after ``last_layer`` (``layer2``), ImageNet weights.
 * ``readout``: ``spatial_softmax`` (keypoints, ``2C``), ``mean_pool`` (``C``), ``flatten`` (whole map as a vector),
   or ``attention_pool``: the camera side sends the feature map ``(C, h, w)`` as the observation group ``z_<camera>``
@@ -37,6 +37,7 @@ from .scene import BaseScene
 
 CAMERA_MODALITIES = {
     "scene": Modality.CAMERA_SCENE_RGB,
+    "front": Modality.CAMERA_FRONT_RGB,
     "tool_left": Modality.CAMERA_TOOL_LEFT_RGB,
     "tool_right": Modality.CAMERA_TOOL_RIGHT_RGB,
 }
@@ -149,7 +150,8 @@ def build_camera_model(cfg: dict) -> th.nn.Module:
 @register_env("reacher_vffe")
 class ReacherVffeEnv(ReacherEnv):
     DEFAULT_MODALITIES = frozenset(
-        {Modality.TCP_POSE, Modality.OBJECT_POSE, *CAMERA_MODALITIES.values()}
+        {Modality.TCP_POSE, Modality.OBJECT_POSE}
+        | {CAMERA_MODALITIES[c] for c in DEFAULT_CAMERA_ENCODER["cameras"]}
     )
 
     _map_dtype = (
@@ -166,6 +168,8 @@ class ReacherVffeEnv(ReacherEnv):
             **(cfg.env_cfg.env_specific_dict.get("camera_encoder") or {}),
         }
         self._set_cameras(cfg_encoder["cameras"])
+        if "front" in self._cameras and cfg.env_cfg.front_camera is None:
+            raise ValueError("the `front` camera needs `env.front_camera`")
         self._canonicalize_tcp_quat = bool(
             cfg_encoder.get("canonicalize_tcp_quat", True)
         )

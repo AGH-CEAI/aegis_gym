@@ -88,7 +88,11 @@ class PolicyPreviewRecorder:
         self._num_envs = min(env.num_envs, len(POLICY_PREVIEW_SEEDS))
         self._seeds = POLICY_PREVIEW_SEEDS[: self._num_envs]
         self._camera_modalities: list[Modality] = (
-            [m for m in IMAGE_MODALITIES if m in self._env.available_modalities]
+            [
+                m
+                for m in (*IMAGE_MODALITIES, Modality.CAMERA_FRONT_RGB)
+                if m in self._env.available_modalities
+            ]
             if self._env.has_camera_observations()
             else []
         )

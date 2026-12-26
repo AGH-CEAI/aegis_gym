@@ -1,4 +1,5 @@
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -6,6 +7,14 @@ import pytest
 from aegis_gym.config.config_manager import ConfigManager
 from aegis_gym.config.types import EnvCfg, SceneCameraCfg
 from aegis_gym.envs.utils.camera_pose import pose_matrix, scene_camera_offset
+
+FRONT_PHOTO = (  # base frame point (seen by the scene camera), pixel in the front crop
+    ((0.3588, -0.0701, -0.003), (1359.1, 1406.2)),
+    ((0.3584, -0.0203, -0.003), (1539.9, 1406.2)),
+    ((0.4342, -0.2180, -0.003), (760.1, 1508.4)),
+    ((0.4835, -0.2173, -0.003), (719.5, 1589.9)),
+    ((0.4327, -0.0698, -0.003), (1350.3, 1512.4)),
+)
 
 
 def _default_env() -> dict:
@@ -48,3 +57,18 @@ def test_scene_camera_round_trips_through_a_dict():
 def test_pose_matrix():
     T = pose_matrix([1.0, 2.0, 3.0], [math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)])
     assert T @ [1.0, 0.0, 0.0, 1.0] == pytest.approx([1.0, 3.0, 3.0, 1.0])
+
+
+@pytest.mark.parametrize("preset", ["front", "static"])
+def test_front_camera_is_optional_and_reproduces_the_photo(preset):
+    """Pixels of the photo of 2026-12-26 (3040 x 3040 crop) of the corners of a red tape on the table."""
+    assert EnvCfg.from_dict(_default_env()).front_camera is None
+    path = Path(f"aegis_gym/config/presets/reacher_vffe_attn_{preset}.yaml")
+    cfg_file = ConfigManager._load_yaml(path)
+    encoder = cfg_file["env"]["env_specific_dict"]["camera_encoder"]
+    groups = [f"z_{c}" for c in encoder["cameras"]]
+    assert cfg_file["rl"]["obs_groups"]["actor"] == ["policy", *groups]
+    cfg = EnvCfg.from_dict({**_default_env(), **cfg_file["env"]}).front_camera
+    assert isinstance(cfg, SceneCameraCfg)
+    for point, pixel in FRONT_PHOTO:
+        assert np.linalg.norm(_project(cfg, point, 3040) - pixel) < 12.0
