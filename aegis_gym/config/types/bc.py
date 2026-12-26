@@ -57,6 +57,18 @@ class MemoryCfg(BaseCfg):
 
 
 @dataclass(slots=True)
+class LatentPredictorCfg(BaseCfg):
+    # a small latent world model between the student's features and the action head: from the features' history
+    # and the last executed actions it predicts the features of the clean image (without the image
+    # augmentation: camera freezes, distractors, ...). Needs the "identity" memory (the chunks of steps in time
+    # order); starts as the plain student, also from its checkpoint (`--resume`)
+    enabled: bool = False
+    action_history: int = 3  # the executed actions before the current step
+    hidden_dim: int = 384
+    loss_weight: float = 1.0  # of the clean features' loss
+
+
+@dataclass(slots=True)
 class DynamicsCfg(BaseCfg):
     # the latent world model of MVDeepMDP (Bartyzel, RA-L 2024) on the multimodal experts: per expert and
     # for the joint latent a Gaussian transition p(z_t+1 | z_t, a_t) (the executed action) and a reward
@@ -140,6 +152,7 @@ class PolicyBCCfg(BaseCfg):
     # `BaseEnv.get_state_obs()`); empty for an image-only student
     state_obs: list[str] = field(default_factory=lambda: ["tcp_pose"])
     memory: MemoryCfg = field(default_factory=MemoryCfg)
+    latent_predictor: LatentPredictorCfg = field(default_factory=LatentPredictorCfg)
     # a decoder of the tee's planar pose (x, y in dm, sin / cos yaw) from the action head's input (the
     # memory's output, the features without a memory), its loss weighted by this (0: no decoder)
     latent_pose_loss_weight: float = 0.0

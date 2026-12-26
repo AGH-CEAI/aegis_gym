@@ -38,21 +38,27 @@ from .bc_policy import (
     latent_pose_errors,
     latent_pose_target,
 )
+from .latent_predictor import PredictorState
 from .writer_cfg import resolve_log_writer_cfg
+
+# the parts of a student that can be added to the checkpoint of the same student without them
+_ADDED_MODULES = ("memory.", "predictor.")
 
 
 def add_memory_to_checkpoint(
     checkpoint: dict[str, Any], policy: Policy
 ) -> dict[str, Any]:
     """
-    The checkpoint of a memoryless student as one of `policy`, the same student with a residual memory.
+    The checkpoint of a memoryless student as one of `policy`, the same student with a residual memory
+    and / or a latent predictor.
 
     The heads read the memory's output concatenated before the features (`ResidualMemory`), so their
-    first layers get zero weights for it: the student acts as before until the training uses the memory.
-    The memory keeps its initial weights; the optimizer's moments are kept for the old weights (zeros
-    for the added ones).
+    first layers get zero weights for it; the predictor's correction starts at zero: the student acts as
+    before until the training uses them. The added modules keep their initial weights; the optimizer's
+    moments are kept for the old weights (zeros for the widened ones).
     """
-    if not policy._cfg.memory.residual:
+    has_memory_weights = any(k.startswith("memory.") for k in policy.state_dict())
+    if has_memory_weights and not policy._cfg.memory.residual:
         raise ValueError("Adding a memory to a checkpoint needs memory.residual")
     new_state = policy.state_dict()
     memory_dim = policy.memory.output_dim - policy.memory.input_dim
@@ -69,15 +75,19 @@ def add_memory_to_checkpoint(
         return F.pad(old, (memory_dim, 0))
 
     converted = dict(checkpoint)
-    memory_weights = {k: v for k, v in new_state.items() if k.startswith("memory.")}
+    added_weights = {k: v for k, v in new_state.items() if k.startswith(_ADDED_MODULES)}
     for key in ("model_state_dict", "raw_model_state_dict"):
         if key in checkpoint:
             old_weights = {k: widen(k, v) for k, v in checkpoint[key].items()}
-            converted[key] = old_weights | memory_weights
+            converted[key] = added_weights | old_weights
 
     optimizer = checkpoint["optimizer_state_dict"]
     names = [name for name, _ in policy.named_parameters()]
-    old_names = [name for name in names if not name.startswith("memory.")]
+    old_names = [
+        name
+        for name in names
+        if name in checkpoint["model_state_dict"] or not name.startswith(_ADDED_MODULES)
+    ]
     (group,) = optimizer["param_groups"]
     if len(group["params"]) != len(old_names):
         raise ValueError("The optimizer's parameters don't match the student's")
@@ -236,6 +246,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
         )
 
         self._latent_distill_dim = self._resolve_latent_distill()
+        # the latent predictor's targets are stored only for the training (with a teacher)
+        self._store_clean_latents = (
+            self._policy.predictor is not None and self._teacher is not None
+        )
 
         # Initialize optimizer
         self._optimizer = th.optim.Adam(
@@ -258,6 +272,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
             "dtype": self._policy.dtype,
             "image_dtype": _IMAGE_BUFFER_DTYPES[self.cfg_train.image_buffer_dtype],
             "teacher_latent_dim": self._latent_distill_dim,
+            "clean_latent_dim": (
+                self._policy.memory.input_dim if self._store_clean_latents else 0
+            ),
         }
         self._check_buffer_fits(ExperienceBuffer.estimate_bytes(**buffer_args))
         self._buffer = ExperienceBuffer(device=str(self.device), **buffer_args)
@@ -341,6 +358,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     return_latents=True,
                     executed_actions=batch["executed_actions"],
                 )
+                if self._policy.predictor is not None:
+                    self._policy.clean_latent_loss(th.zeros_like(latent))
                 world_model = self._policy.world_model_losses(
                     batch["executed_actions"][memory.burn_in :],
                     batch["rewards"][memory.burn_in :],
@@ -771,6 +790,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
             0
             if self._memory_cfg.type == "identity"
             and not getattr(self._policy, "has_prior_expert", False)
+            and getattr(self._policy, "predictor", None) is None
             else self._memory_cfg.burn_in
         )
         return self._buffer.get_sequence_batches(
@@ -802,6 +822,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
             batch["rewards"][burn_in:],
             batch["episode_starts"][burn_in:],
         )
+        if getattr(self._policy, "predictor", None) is not None:
+            self._world_model_losses["clean_latent"] = self._policy.clean_latent_loss(
+                batch["clean_latents"][burn_in:]
+            )
         # the student's action change step to step within the chunks (not across an episode start)
         keep = (~batch["episode_starts"][burn_in:][1:]).to(actions.dtype)
         change = (actions[1:] - actions[:-1]).pow(2).sum(dim=-1)
@@ -822,6 +846,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
             loss = loss + cfg.kl_weight * losses["dynamics_kl"]
         if "reward_nll" in losses:
             loss = loss + cfg.reward_weight * losses["reward_nll"]
+        if "clean_latent" in losses:
+            weight = self.cfg_train.policy.latent_predictor.loss_weight
+            loss = loss + weight * losses["clean_latent"]
         return loss
 
     def _discard_interrupted_episodes(self) -> None:
@@ -952,6 +979,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                             if self._latent_distill_dim
                             else None
                         ),
+                        clean_latents=self._clean_latents(state),
                     )
 
                     student_action = self._student_step(
@@ -974,6 +1002,12 @@ class BehaviorCloningRunner(BasePolicyRunner):
                         ):
                             self._memory_state = self._memory_state._replace(
                                 action=action.detach().clamp(-1.0, 1.0)
+                            )
+                        elif isinstance(
+                            getattr(self, "_memory_state", None), PredictorState
+                        ):
+                            self._memory_state = self._memory_state.with_last_action(
+                                action.detach().clamp(-1.0, 1.0)
                             )
 
                     # on the new states, unlike the action loss on the (trained on) buffer
@@ -1018,6 +1052,19 @@ class BehaviorCloningRunner(BasePolicyRunner):
         if self._use_teacher_mixing:
             stats["teacher_intervention_rate"] = sums["intervention"] / n
         return stats
+
+    def _clean_latents(self, state: th.Tensor) -> th.Tensor | None:
+        """
+        The features of the images without the augmentation, the latent predictor's target: of the EMA
+        student if there is one (a slowly moving target). None when nothing predicts them.
+        """
+        if not getattr(self, "_store_clean_latents", False):
+            return None
+        images = innermost_env(self.env).get_modality_observations(
+            modalities=IMAGE_MODALITIES
+        )
+        rgb = th.cat([images[m] for m in IMAGE_MODALITIES], dim=1).float()
+        return (self._ema_policy or self._policy).clean_features(rgb, state)
 
     def _student_step(
         self, rgb_obs: th.Tensor, state: th.Tensor, episode_starts: th.Tensor
@@ -1297,17 +1344,19 @@ class BehaviorCloningRunner(BasePolicyRunner):
     def load(self, path: Path) -> None:
         """
         Load model checkpoint. A memoryless student's one also starts the training of the same student
-        with a residual memory (see `add_memory_to_checkpoint`).
+        with a residual memory or a latent predictor (see `add_memory_to_checkpoint`).
         """
         checkpoint = th.load(path, map_location=self.device, weights_only=False)
-        has_memory_weights = any(
-            name.startswith("memory.") for name in self._policy.state_dict()
-        )
-        if has_memory_weights and not any(
-            name.startswith("memory.") for name in checkpoint["model_state_dict"]
-        ):
+        missing = {
+            name.split(".")[0]
+            for name in self._policy.state_dict()
+            if name.startswith(_ADDED_MODULES)
+            and name not in checkpoint["model_state_dict"]
+        }
+        if missing:
             get_logger("BCRunner").warning(
-                f"No memory in {path}: added to the student with its initial weights"
+                f"No {' and '.join(sorted(missing))} in {path}: added to the student with the "
+                "initial weights"
             )
             checkpoint = add_memory_to_checkpoint(checkpoint, self._policy)
         ema_policy = getattr(self, "_ema_policy", None)

@@ -29,6 +29,12 @@ from .bc_fusions import (
     SpatialAttentionFusion,
     VectorAttentionFusion,
 )
+from .latent_predictor import (
+    LatentPredictor,
+    PredictorState,
+    clean_latent_loss,
+    previous_actions,
+)
 
 # the latent pose decoder's x, y in dm: on the scale of the sin / cos of the yaw
 LATENT_POSE_XY_SCALE = 10.0
@@ -378,6 +384,23 @@ class Policy(nn.Module):
             vision_obs_dim = self.feature_fusion.output_dim
             features_dim = vision_obs_dim + state_obs_dim
         self.memory = build_memory(self._cfg.memory, input_dim=features_dim)
+        self.predictor: LatentPredictor | None = None
+        # the features before and after the prediction on the last `sequence()`, for the loss
+        self._last_prediction: tuple[th.Tensor, th.Tensor] | None = None
+        if self._cfg.latent_predictor.enabled:
+            if (
+                self._cfg.memory.type != "identity"
+                or self._cfg.multimodal.dynamics.enabled
+            ):
+                raise ValueError(
+                    "latent_predictor needs memory.type 'identity' and no multimodal.dynamics"
+                )
+            self.predictor = LatentPredictor(
+                self._cfg.latent_predictor, features_dim, state_obs_dim, action_dim
+            )
+            logger.info(
+                f"Latent predictor of the clean image, last {self.predictor.action_history} actions"
+            )
         action_input_dim = (
             features_dim if self.memory is None else self.memory.output_dim
         )
@@ -585,9 +608,13 @@ class Policy(nn.Module):
         """The world model's joint transition is a gPoE expert (`dynamics.prior_expert`)."""
         return self.dynamics is not None and self._cfg.multimodal.dynamics.prior_expert
 
-    def initial_memory_state(self, batch_size: int) -> MemoryState | PriorMemoryState:
+    def initial_memory_state(
+        self, batch_size: int
+    ) -> MemoryState | PriorMemoryState | PredictorState:
         # the parameters' device: `self.device` is the one at the construction (before `.to()`)
         device = next(self.parameters()).device
+        if self.predictor is not None:
+            return self.predictor.initial_state(batch_size, device)
         state = self.memory.initial_state(batch_size, device)
         if not self.has_prior_expert:
             return state
@@ -617,6 +644,14 @@ class Policy(nn.Module):
             return self._prior_step(
                 rgb_obs, state_obs, memory_state, episode_starts, return_latent
             )
+        if self.predictor is not None:
+            state = self.predictor.reset(memory_state, episode_starts)
+            y, state = self.predictor.step(
+                self._features(rgb_obs, state_obs), state_obs, state
+            )
+            actions = self.action_head(y)
+            state = self.predictor.push_action(state, actions.detach().clamp(-1.0, 1.0))
+            return (actions, state, y) if return_latent else (actions, state)
         memory_state = self.memory.reset(memory_state, episode_starts)
         features = self._features(rgb_obs, state_obs)
         y, memory_state = self.memory.step(features, memory_state)
@@ -671,9 +706,22 @@ class Policy(nn.Module):
         steps, from the initial memory state: the first `burn_in` steps only warm the state up
         (without gradients), the state is reset at the `episode_starts` [time, batch]. With
         `return_latents`, also the action head's inputs [time - burn_in, batch, ...]. The prior expert
-        needs the `executed_actions` [time, batch, action_dim].
+        and the latent predictor need the `executed_actions` [time, batch, action_dim].
         """
         batch_size = rgb_obs.shape[1]
+        if self.predictor is not None:
+            if executed_actions is None:
+                raise ValueError(
+                    "The latent predictor needs the executed actions of the chunks."
+                )
+            return self._predictor_sequence(
+                rgb_obs,
+                state_obs,
+                episode_starts,
+                burn_in,
+                executed_actions,
+                return_latents,
+            )
         if self.has_prior_expert:
             if executed_actions is None:
                 raise ValueError(
@@ -700,6 +748,57 @@ class Policy(nn.Module):
         y, _ = self.memory.sequence(features, state, episode_starts[burn_in:])
         actions = self.action_head(y)
         return (actions, y) if return_latents else actions
+
+    def _predictor_sequence(
+        self,
+        rgb_obs: th.Tensor,
+        state_obs: th.Tensor,
+        episode_starts: th.Tensor,
+        burn_in: int,
+        executed_actions: th.Tensor,
+        return_latents: bool,
+    ) -> th.Tensor | tuple[th.Tensor, th.Tensor]:
+        """`sequence()` with the latent predictor."""
+        hidden = self.predictor.initial_state(rgb_obs.shape[1], rgb_obs.device).hidden
+        past = previous_actions(
+            executed_actions, episode_starts, self.predictor.action_history
+        )
+        if burn_in > 0:
+            with th.no_grad():
+                _, hidden = self.predictor.sequence(
+                    self._chunk_features(rgb_obs[:burn_in], state_obs[:burn_in]),
+                    state_obs[:burn_in],
+                    past[:burn_in],
+                    hidden,
+                    episode_starts[:burn_in],
+                )
+        features = self._chunk_features(rgb_obs[burn_in:], state_obs[burn_in:])
+        y, _ = self.predictor.sequence(
+            features,
+            state_obs[burn_in:],
+            past[burn_in:],
+            hidden,
+            episode_starts[burn_in:],
+        )
+        self._last_prediction = (features, y)
+        actions = self.action_head(y)
+        return (actions, y) if return_latents else actions
+
+    @th.no_grad()
+    def clean_features(self, rgb_obs: th.Tensor, state_obs: th.Tensor) -> th.Tensor:
+        """The features of one step (in the evaluation mode), leaving the last fusion's statistics alone."""
+        last_fusion = getattr(self, "last_fusion", None)
+        features = self._features(rgb_obs, state_obs)
+        self.last_fusion = last_fusion
+        return features
+
+    def clean_latent_loss(self, clean_latents: th.Tensor) -> th.Tensor:
+        """The latent predictor's loss on the last `sequence()` to `clean_latents` [time, batch, D]."""
+        features, predicted = self._last_prediction
+        self._last_prediction = (
+            None  # its graph would keep the policy from being copied
+        )
+        return clean_latent_loss(predicted, features, clean_latents)
 
     def _features(self, rgb_obs: th.Tensor, state_obs: th.Tensor) -> th.Tensor:
         if self.multimodal is not None:
@@ -1027,6 +1126,7 @@ class Policy(nn.Module):
             "_last_step_prior",
             "_last_carry",
             "_chunk_priors",
+            "_last_prediction",
         ):
             if hasattr(self, name):
                 setattr(self, name, None)
@@ -1342,6 +1442,7 @@ class ExperienceBuffer:
         dtype: th.dtype | None = None,
         image_dtype: th.dtype | None = None,
         teacher_latent_dim: int = 0,
+        clean_latent_dim: int = 0,
     ):
         self._num_envs = num_envs
         self._teacher_latent_dim = teacher_latent_dim
@@ -1386,6 +1487,12 @@ class ExperienceBuffer:
             if teacher_latent_dim > 0
             else None
         )
+        # the student's features of the clean image at each step (the latent predictor's target)
+        self._clean_latents = (
+            th.zeros(max_size, num_envs, clean_latent_dim, dtype=dtype, device=device)
+            if clean_latent_dim > 0
+            else None
+        )
 
     def add(
         self,
@@ -1397,10 +1504,12 @@ class ExperienceBuffer:
         goal_poses: th.Tensor | None = None,
         contacts: th.Tensor | None = None,
         teacher_latents: th.Tensor | None = None,
+        clean_latents: th.Tensor | None = None,
     ) -> None:
         """
         `teacher_latents` [num_envs, 2 * teacher_latent_dim]: the teacher's joint mean and log
-        variance (required with a `teacher_latent_dim`).
+        variance (required with a `teacher_latent_dim`). `clean_latents` [num_envs, clean_latent_dim]:
+        the student's features of the clean image (required with a `clean_latent_dim`).
         Add experience to buffer; `episode_starts` [num_envs] marks the first steps of episodes,
         `goal_poses` [num_envs, 3] the goals' x, y, yaw (zeros without), `contacts` [num_envs] the
         robot touching the tee (zeros without).
@@ -1423,6 +1532,10 @@ class ExperienceBuffer:
             if teacher_latents is None:
                 raise ValueError("The buffer stores the teacher latents: pass them")
             self._teacher_latents[self._ptr] = teacher_latents
+        if self._clean_latents is not None:
+            if clean_latents is None:
+                raise ValueError("The buffer stores the clean latents: pass them")
+            self._clean_latents[self._ptr] = clean_latents
         self._executed_actions[self._ptr] = 0.0
         self._rewards[self._ptr] = 0.0
         self._size = min(self._size + 1, self._max_size)
@@ -1509,7 +1622,12 @@ class ExperienceBuffer:
                     oldest + batch[:, 0].unsqueeze(0) - burn_in + steps.unsqueeze(1)
                 ) % self._max_size
                 env_idx = batch[:, 1].unsqueeze(0)
-                yield {
+                clean = (
+                    {}
+                    if self._clean_latents is None
+                    else {"clean_latents": self._clean_latents[time_idx, env_idx]}
+                )
+                yield clean | {
                     "rgb_obs": self._decode_images(self._rgb_obs[time_idx, env_idx]),
                     "robot_pose": self._robot_pose[time_idx, env_idx],
                     "object_poses": self._object_poses[time_idx, env_idx],
@@ -1542,6 +1660,7 @@ class ExperienceBuffer:
         dtype: th.dtype,
         image_dtype: th.dtype,
         teacher_latent_dim: int = 0,
+        clean_latent_dim: int = 0,
     ) -> int:
         """Memory of the buffer tensors allocated in `__init__`."""
         steps = max_size * num_envs
@@ -1550,7 +1669,13 @@ class ExperienceBuffer:
         )
         # the state, object pose, goal x / y / yaw, label, executed action, reward, contact
         other_bytes = (
-            state_dim + 7 + 3 + 2 * action_dim + 2 + 2 * teacher_latent_dim
+            state_dim
+            + 7
+            + 3
+            + 2 * action_dim
+            + 2
+            + 2 * teacher_latent_dim
+            + clean_latent_dim
         ) * th.empty(0, dtype=dtype).element_size()
         episode_start_bytes = 1
         return steps * (image_bytes + other_bytes + episode_start_bytes)
@@ -1568,6 +1693,8 @@ class ExperienceBuffer:
         self._contacts.zero_()
         if self._teacher_latents is not None:
             self._teacher_latents.zero_()
+        if self._clean_latents is not None:
+            self._clean_latents.zero_()
         self._ptr = 0
         self._size = 0
 
