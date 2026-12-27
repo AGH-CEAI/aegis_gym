@@ -38,6 +38,7 @@ from .bc_policy import (
     latent_pose_errors,
     latent_pose_target,
 )
+from .console_progress import TrainingProgress, format_duration, format_report
 from .latent_predictor import PredictorState
 from .writer_cfg import resolve_log_writer_cfg
 
@@ -449,7 +450,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
         start_iter = self._current_iter
         end_iter = start_iter + num_learning_iterations
+        progress = TrainingProgress(start_iter=start_iter, end_iter=end_iter)
         for it in range(start_iter, end_iter):
+            progress.start_iteration(it)
             self._apply_lr_schedule(it=it, total_iters=end_iter)
             # Collect experience
             start_time = time.time()
@@ -732,6 +735,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
                     forward_time=forward_time,
                     backward_time=backward_time,
                     bc_stats=bc_stats,
+                    progress=progress,
                 )
 
             self._current_iter = it + 1
@@ -1207,6 +1211,7 @@ class BehaviorCloningRunner(BasePolicyRunner):
         avg_contact_loss: th.Tensor | None = None,
         avg_world_model_loss: th.Tensor | None = None,
         avg_action_rate_loss: th.Tensor | None = None,
+        progress: TrainingProgress | None = None,
     ) -> None:
         if avg_latent_pose_loss is None:
             avg_latent_pose_loss = th.zeros_like(avg_action_loss)
@@ -1297,28 +1302,97 @@ class BehaviorCloningRunner(BasePolicyRunner):
             self.logger.writer.add_scalar("Train/mean_reward", mean_reward, it)
             self.logger.writer.add_scalar("Train/mean_episode_length", mean_length, it)
 
-        print("--------------------------------")
-        info_str = (
-            f" | Iteration:     {it + 1:04d}\n"
-            f" | Action Loss:   {avg_action_loss:.6f}\n"
-            f" | Pose Loss:     {avg_pose_loss:.6f}\n"
-            f" | Total Loss:    {total_loss:.6f}\n"
-            f" | Learning Rate: {current_lr:.6f}\n"
-            f" | Forward Time:  {forward_time:.2f}s\n"
-            f" | Backward Time: {backward_time:.2f}s\n"
-            f" | FPS:           {int(fps)}"
+        losses = {
+            "action": avg_action_loss,
+            "pose": avg_pose_loss,
+            "reconstruction": avg_recon_loss,
+            "latent pose": avg_latent_pose_loss,
+            "expert pose": avg_expert_pose_loss,
+            "contact": avg_contact_loss,
+            "expert KL": avg_expert_kl_loss,
+            "world model": avg_world_model_loss,
+            "action rate": avg_action_rate_loss,
+        }
+        self._print_iteration(
+            it=it,
+            losses={name: float(value) for name, value in losses.items()},
+            current_lr=current_lr,
+            fps=fps,
+            forward_time=forward_time,
+            backward_time=backward_time,
+            bc_stats=bc_stats,
+            episode_metrics=episode_metrics,
+            progress=progress,
         )
 
-        if mean_reward is not None:
-            info_str += f"\n | Mean Reward:   {mean_reward:.4f}"
+    def _print_iteration(
+        self,
+        it: int,
+        losses: dict[str, float],
+        current_lr: float,
+        fps: float,
+        forward_time: float,
+        backward_time: float,
+        bc_stats: dict[str, float],
+        episode_metrics: dict[str, float],
+        progress: TrainingProgress | None = None,
+    ) -> None:
+        """
+        The iteration in the console: the losses (those in use), the student in the rollouts, the timing with
+        the time left. The names missing in the statistics are skipped.
+        """
+        training = {
+            f"Loss {name}": f"{value:.6f}"
+            for name, value in losses.items()
+            if name == "action" or value != 0.0
+        }
+        training["Loss total"] = f"{sum(losses.values()):.6f}"
+        training["Learning rate"] = f"{current_lr:.2e}"
+
+        student = {}
+        if len(self.logger.rewbuffer) > 0:
+            student["Mean reward"] = f"{statistics.mean(self.logger.rewbuffer):.3f}"
+            length = statistics.mean(self.logger.lenbuffer)
+            student["Mean episode length"] = f"{length:.1f} steps"
         if "success_rate" in episode_metrics:
-            info_str += f"\n | Success Rate:  {episode_metrics['success_rate']:.4f}"
-        if "teacher_intervention_rate" in bc_stats:
-            info_str += (
-                f"\n | Teacher Steps: {bc_stats['teacher_intervention_rate']:.4f}"
+            success = f"{episode_metrics['success_rate']:.1%}"
+            student["Success (with the teacher)"] = success
+        for name, key, form in (
+            ("Teacher steps", "teacher_intervention_rate", "{:.1%}"),
+            ("Action error vs teacher", "action_error_onpolicy_executed", "{:.4f}"),
+            ("Tee position error", "latent_pose_pos_err_cm", "{:.2f} cm"),
+            ("Tee yaw error", "latent_pose_yaw_err_deg", "{:.2f} deg"),
+            ("Pose head position error", "pose_pos_err_cm", "{:.2f} cm"),
+        ):
+            if key in bc_stats:
+                student[name] = form.format(bc_stats[key])
+        if getattr(self, "_best_model_iter", -1) >= 0:
+            student["Best model"] = (
+                f"iteration {self._best_model_iter}, "
+                f"{_format_score(self._best_model_score)}"
             )
 
-        print(info_str)
+        steps = f"{int(fps)} steps/s"
+        timing = {
+            "Rollouts": f"{forward_time:.2f} s ({steps})",
+            "Updates": f"{backward_time:.2f} s",
+        }
+        if self.device.type == "cuda":
+            free, total = th.cuda.mem_get_info(self.device)
+            gb = 1024**3
+            timing["GPU memory"] = f"{(total - free) / gb:.1f}/{total / gb:.1f} GB"
+        title = f"Iteration {it + 1}"
+        if progress is not None:
+            title = progress.header()
+            timing["Iteration time"] = (
+                f"{progress.iteration_time:.2f} s on average (with evaluations and previews)"
+            )
+            timing["Elapsed"] = format_duration(progress.elapsed)
+            timing["ETA"] = (
+                f"{format_duration(progress.eta)}, ends at {progress.finish_time()} "
+                "(then the final evaluation)"
+            )
+        print(format_report(title, [training, student, timing]), flush=True)
 
     def save(self, path: Path, infos: dict | None = None) -> None:
         """Save model checkpoint in given `path`."""

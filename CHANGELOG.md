@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The BC training's console log shows the progress, the elapsed time, the time left (ETA, from the last 100 whole iterations, with the evaluations and previews) and when it ends, and the student's statistics: the losses in use, the episode length, the errors against the teacher and of the tee's pose, the best model, the GPU memory.
 - Goal estimator for the randomized goals (`aegis_gym/runners/goal_estimator.py`): a network reads the goal's planar pose with its uncertainty from the scene camera and a latch (a Kalman filter of a constant state) fuses the estimates over the episode, standing in for the privileged `goal_pose` input of a BC student. Trained by `scripts/goal_estimator/train.py` (ClearML artifact `goal_estimator`), evaluated with `eval.py --evaluate-checkpoints --eval-goal-estimator <task id>` (`policy_eval_final_*_goal_estimated`).
 - `dr.goal_pose_error`: the BC student's `goal_pose` input off by a constant within the episode (`position_std`, `yaw_std_deg`), as a goal estimated from the camera; the teacher, the reward and the seeded evaluation episodes keep the true goal.
 - Image augmentation closer to the real station (`dr.image_aug`, off by default): `energy_chain`, the black energy chain along the arm as a swinging curve between two robot links, and `glare`, uneven light constant over the episode (grooves and streaks of the aluminium background, soft bright and dark patches).
