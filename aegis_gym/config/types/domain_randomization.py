@@ -92,13 +92,13 @@ class EnergyChainCfg(BaseCfg):
     prob: float = 0.0  # per episode
     cameras: list[str] = field(default_factory=lambda: ["cam_scene"])
     start_links: list[str] = field(
-        default_factory=lambda: ["upper_arm_link", "forearm_link"]
+        default_factory=lambda: ["forearm_link", "wrist_1_link"]
     )
     end_links: list[str] = field(
-        default_factory=lambda: ["wrist_1_link", "wrist_3_link", "tool_mount_link"]
+        default_factory=lambda: ["wrist_3_link", "tool_mount_link"]
     )
     offset: float = 0.08  # [m], +- per axis from the links' origins
-    bulge: list[float] = field(default_factory=lambda: [0.05, 0.3])  # [m]
+    bulge: list[float] = field(default_factory=lambda: [0.05, 0.22])  # [m]
     swing: float = 0.06  # [m], up to this amplitude
     swing_period_steps: list[int] = field(default_factory=lambda: [50, 150])
     width: list[int] = field(default_factory=lambda: [5, 10])  # [px]
@@ -108,14 +108,14 @@ class EnergyChainCfg(BaseCfg):
 @dataclass(slots=True, frozen=True)
 class GlareCfg(BaseCfg):
     """
-    Uneven light in the images, constant over the episode: streaks on the profiled background above the
-    table's edge (their brightness changes from row to row and fades sideways) and soft bright or dark
-    patches anywhere (reflections, shadows).
+    Uneven light in the images, constant over the episode: the aluminium profiles behind the table's edge
+    (dark horizontal grooves), streaks of light on them (their brightness changes from row to row and fades
+    sideways) and soft bright or dark patches anywhere (reflections, shadows).
     """
 
-    prob: float = (
-        0.0  # per episode, of the streaks and of the patches (drawn separately)
-    )
+    prob: float = 0.0  # per episode, of each of the three (drawn separately)
+    grooves: list[float] = field(default_factory=lambda: [0.1, 0.45])  # subtracted
+    groove_period: list[float] = field(default_factory=lambda: [2.5, 6.0])  # [rows]
     cameras: list[str] = field(default_factory=lambda: ["cam_scene"])
     # the background's part of the image from the top, 0: no streaks
     background_share: float = 0.53

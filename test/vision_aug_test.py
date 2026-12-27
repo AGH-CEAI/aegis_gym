@@ -442,6 +442,14 @@ def test_glare_is_constant_over_the_episode_and_redrawn_after_it():
     assert not th.equal(first[0], second[0]) and th.equal(first[1:], second[1:])
 
 
+def test_glare_grooves_are_dark_rows_of_the_background():
+    cfg = GlareCfg(prob=1.0, patch=[0.0, 0.0], streaks=[0.0, 0.0], background_share=0.5)
+    out = _wrapper(_aug_with(glare=cfg))._augment(_images())["cam_scene"]
+    assert (out[:, :, 8:] == 0.5).all()
+    assert (out[:, :, :8].amin(dim=(1, 2, 3)) < 0.5).all() and (out <= 0.5).all()
+    assert (out == out[..., :1]).all()  # the same over the width
+
+
 def test_glare_streaks_stay_above_the_table():
     cfg = GlareCfg(prob=1.0, patch=[0.0, 0.0], background_share=0.5)
     out = _wrapper(_aug_with(glare=cfg))._augment(_images())["cam_scene"]

@@ -450,6 +450,15 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         fade = th.exp(-(((cols - centre) / spread) ** 2) / 2)
         active = th.rand(n, cameras, 1, 1, device=dev) < cfg.prob
         background = (rows < cfg.background_share).view(1, 1, H, 1)
+        # the grooves: about a row per period, as dark over the whole width
+        groove = th.rand(n, cameras, 1, 1, device=dev) < cfg.prob
+        period = _uniform(cfg.groove_period, (n, cameras, 1, 1), dev)
+        row = th.arange(H, device=dev).view(1, 1, H, 1)
+        phase = (row / period + th.rand(n, cameras, 1, 1, device=dev)) % 1.0
+        depth = (1.0 - (phase - 0.5).abs() * period).clamp(0.0, 1.0)
+        light -= (groove * background * depth) * _uniform(
+            cfg.grooves, (n, cameras, 1, 1), dev
+        )
         light += (active * background * rows_gain * fade) * _uniform(
             cfg.streaks, (n, cameras, 1, 1), dev
         )
