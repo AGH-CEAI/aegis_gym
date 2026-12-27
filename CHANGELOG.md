@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The BC training's console log shows the progress, the elapsed time, the time left (ETA, from the last 100 whole iterations, with the evaluations and previews) and when it ends, and the student's statistics: the losses in use, the episode length, the errors against the teacher and of the tee's pose, the best model, the GPU memory.
 - [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added Peg-in-Hole environment with admittance control, EMA-smoothed actions and force observation, staged reward, termination on success and domain randomization, with its PPO preset and an oracle smoke run script.
 - [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added attaching an object to the TCP (simulation only); its contacts count into the F/T reading.
 - [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added per env object friction randomization.
