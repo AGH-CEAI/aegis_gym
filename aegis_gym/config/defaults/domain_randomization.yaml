@@ -40,6 +40,27 @@ image_aug:
         offset: 0.03  # [m], +- per axis from the link origin
         width: [6, 14]  # [px]
         value: [0.0, 0.2]  # the grey level
+    # the black energy chain along the arm: a swinging curve between two links, per episode, the sim only
+    energy_chain:
+        prob: 0.0
+        cameras: ["cam_scene"]
+        start_links: ["upper_arm_link", "forearm_link"]
+        end_links: ["wrist_1_link", "wrist_3_link", "tool_mount_link"]
+        offset: 0.08  # [m], +- per axis from the links' origins
+        bulge: [0.05, 0.3]  # [m], sideways
+        swing: 0.06  # [m], up to this amplitude
+        swing_period_steps: [50, 150]
+        width: [5, 10]  # [px]
+        value: [0.0, 0.15]  # the grey level
+    # uneven light, constant over the episode: streaks on the background above the table, soft patches anywhere
+    glare:
+        prob: 0.0  # of the streaks and of the patches, drawn separately
+        cameras: ["cam_scene"]
+        background_share: 0.53  # of the image height, from the top
+        streaks: [-0.2, 0.6]  # added to the [0, 1] image
+        patches: 3  # 1..patches
+        patch: [-0.25, 0.3]  # added
+        patch_size: [0.06, 0.3]  # sigma / the image side
     # a box over the goal (the target), per episode, the sim only; max_steps 0: to the episode end
     target_occlusion:
         prob: 0.0

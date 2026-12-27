@@ -10,6 +10,8 @@ from aegis_gym.config.types import (
     ArmDistractorCfg,
     CameraDropoutCfg,
     CutoutCfg,
+    EnergyChainCfg,
+    GlareCfg,
     ImageAugCfg,
     TargetOcclusionCfg,
 )
@@ -378,6 +380,72 @@ def test_arm_distractors_only_on_their_cameras_and_with_prob_0_none():
 
     assert (on["cam_tool_left"] == 0.5).all() and (on["cam_scene"] == 0.1).any()
     assert all((off[m.value] == 0.5).all() for m in IMAGE_MODALITIES)
+
+
+def _aug_with(**parts) -> ImageAugCfg:
+    aug = _no_photometric()
+    return ImageAugCfg(**{f: getattr(aug, f) for f in aug.__slots__} | parts)
+
+
+def _chain_wrapper(**cfg) -> VisionAugEnvWrapper:
+    """The camera of `_distractor_wrapper()`; the chain from the left to the right through the centre."""
+    links = {"start_links": ["forearm_link"], "end_links": ["wrist_3_link"]}
+    wrapper = _wrapper(_aug_with(energy_chain=EnergyChainCfg(**links | cfg)))
+    wrapper._env.get_robot_link_positions = lambda names: th.tensor(
+        [[-0.75, 0.0, -1.0], [0.75, 0.0, -1.0]]
+    ).expand(NUM_ENVS, 2, 3)
+    wrapper._env.get_camera_view = lambda camera: (
+        th.eye(4).expand(NUM_ENVS, 4, 4),
+        90.0,
+        RES,
+    )
+    return wrapper
+
+
+def test_the_energy_chain_joins_the_links_and_swings():
+    wrapper = _chain_wrapper(prob=1.0)
+    prof = wrapper._aug_profile
+    prof["chain_offset"][:] = prof["chain_bulge"][:] = 0.0
+    prof["chain_width"][:], prof["chain_value"][:] = 2, 0.1
+    prof["chain_phase"][:] = 0.0
+    prof["chain_frequency"][:] = th.pi / 2
+    prof["chain_swing"][:] = th.tensor([0.0, -0.5, 0.0])  # down the image
+
+    straight = wrapper._augment(_images())["cam_scene"][0, 0] == 0.1
+    assert straight.nonzero()[:, 0].min() >= 7 and straight.nonzero()[:, 0].max() <= 9
+    assert straight.any(dim=0)[2:14].all()  # without gaps between the links
+
+    wrapper._episode_steps[:] = 1  # a quarter of the period: the largest swing
+    bent = wrapper._augment(_images())["cam_scene"][0, 0] == 0.1
+    # the middle by 0.5 m = 1/4 of the image, the ends stay at the links
+    middle = bent[:, 8].nonzero().float().mean()
+    assert middle == pytest.approx(12, abs=1.0)
+    assert bent[:, 2].nonzero().float().mean() < 10
+
+
+def test_the_energy_chain_only_on_its_cameras_and_with_prob_0_none():
+    on = _chain_wrapper(prob=1.0, width=[4, 6])._augment(_images())
+    off = _chain_wrapper(prob=0.0)._augment(_images())
+    assert (on["cam_tool_left"] == 0.5).all() and (on["cam_scene"] < 0.2).any()
+    assert all((off[m.value] == 0.5).all() for m in IMAGE_MODALITIES)
+
+
+def test_glare_is_constant_over_the_episode_and_redrawn_after_it():
+    wrapper = _wrapper(_aug_with(glare=GlareCfg(prob=1.0)))
+    first = wrapper._augment(_images())["cam_scene"]
+    assert th.equal(first, wrapper._augment(_images())["cam_scene"])
+    assert (wrapper._augment(_images())["cam_tool_left"] == 0.5).all()
+    assert (first.flatten(1).std(dim=1) > 0).all()
+
+    wrapper._resample_aug_profile(th.tensor([0]))
+    second = wrapper._augment(_images())["cam_scene"]
+    assert not th.equal(first[0], second[0]) and th.equal(first[1:], second[1:])
+
+
+def test_glare_streaks_stay_above_the_table():
+    cfg = GlareCfg(prob=1.0, patch=[0.0, 0.0], background_share=0.5)
+    out = _wrapper(_aug_with(glare=cfg))._augment(_images())["cam_scene"]
+    assert (out[:, :, 8:] == 0.5).all() and (out[:, :, :8] != 0.5).any()
 
 
 def test_step_resampling_draws_new_boxes_every_step():
