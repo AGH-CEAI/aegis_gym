@@ -396,6 +396,16 @@ class GenesisScene(BaseScene):
             rgb = rgb.unsqueeze(0)
         return rgb[..., :3].to(dtype=th.uint8)
 
+    def get_camera_view(
+        self, camera: CameraName
+    ) -> tuple[th.Tensor, float, tuple[int, int]]:
+        """[B, 4, 4] camera -> world (OpenGL convention), the vertical fov [deg], (width, height)."""
+        cam = self._cameras[camera]
+        transform = th.as_tensor(cam.get_transform(), device=self.device).float()
+        if transform.dim() == 2:
+            transform = transform.unsqueeze(0).expand(self.num_envs, 4, 4)
+        return transform, float(cam.fov), tuple(cam.res)
+
     def observe_camera(self, camera: CameraName, modality: CameraModality) -> th.Tensor:
         if not modality == CameraModality.RGB:
             raise ValueError(

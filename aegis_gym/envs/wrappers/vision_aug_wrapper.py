@@ -4,10 +4,43 @@ import torch as th
 import torch.nn.functional as F
 from tensordict import TensorDict
 
-from aegis_gym.config.types import IMAGE_MODALITIES, EnvCfg, ImageAugCfg, Modality
+from aegis_gym.config.types import (
+    IMAGE_MODALITIES,
+    CameraName,
+    EnvCfg,
+    ImageAugCfg,
+    Modality,
+)
 
 from ..base_env import BaseEnv, ResetReturn, StepReturn
+from ..utils.push_t_visibility import project_points
 from .base_wrapper import BaseEnvWrapper
+
+# straight pieces of the energy chain's curve in the image
+ENERGY_CHAIN_PIECES = 14
+
+
+def _uniform(
+    low_high: list[float], shape: tuple[int, ...], device: th.device
+) -> th.Tensor:
+    low, high = low_high
+    return low + (high - low) * th.rand(shape, device=device)
+
+
+def _distance_to_segments(
+    a: th.Tensor, b: th.Tensor, height: int, width: int
+) -> th.Tensor:
+    """[N, K, H, W] the pixels' distances to the segments between `a` and `b` [N, K, 2] (column, row)."""
+    cols, rows = th.meshgrid(
+        th.arange(width, device=a.device),
+        th.arange(height, device=a.device),
+        indexing="xy",
+    )
+    grid = th.stack([cols, rows], dim=-1).float()  # [H, W, 2]
+    ab = (b - a)[:, :, None, None]
+    ap = grid - a[:, :, None, None]
+    t = ((ap * ab).sum(-1) / (ab * ab).sum(-1).clamp(min=1e-6)).clamp(0.0, 1.0)
+    return (ap - t.unsqueeze(-1) * ab).norm(dim=-1)
 
 
 class VisionAugEnvWrapper(BaseEnvWrapper):
@@ -21,10 +54,10 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         self.image_resolution = cfg_env.image_resolution
         self.device = env.device
         self._aug_profile: dict[str, th.Tensor] = self._init_aug_profile()
+        self._episode_steps = th.zeros(self.num_envs, dtype=th.long, device=self.device)
 
     def get_observations(self) -> TensorDict:
         obs = self.get_modality_observations()
-        obs = self._augment(obs)
         agent_obs = self._build_agent_observations(obs)
         return self._format_rslrl_observations(agent_obs)
 
@@ -40,9 +73,9 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         if not image_keys:
             return obs
 
-        images = obs.select(*image_keys)
-        augmented = images.apply(self._apply_image_augmentation)
-        obs.update(augmented)
+        for key in image_keys:
+            camera = IMAGE_MODALITIES.index(Modality(key))
+            obs[key] = self._apply_image_augmentation(obs[key], camera)
         return obs
 
     def reset(self) -> ResetReturn:
@@ -62,6 +95,11 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
 
     def step(self, actions: th.Tensor) -> StepReturn:
         res = self._env.step(actions)
+        # the env resets its ended episodes itself (its own `apply_domain_randomization()`, not this one)
+        self._episode_steps += 1
+        ended = res.dones.bool().nonzero().flatten()
+        if len(ended):
+            self._resample_aug_profile(ended)
         return res
 
     def _init_aug_profile(self) -> dict[str, th.Tensor]:
@@ -80,6 +118,8 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             "cutout_x": th.zeros(N, dtype=th.long, device=self.device),
             "cutout_h": th.zeros(N, dtype=th.long, device=self.device),
             "cutout_w": th.zeros(N, dtype=th.long, device=self.device),
+            **self._sample_energy_chain(N),
+            **self._sample_glare(N),
         }
 
     def _resample_aug_profile(self, envs_idx: th.Tensor) -> None:
@@ -131,7 +171,135 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
         self._aug_profile["cutout_y"][envs_idx] = ys
         self._aug_profile["cutout_x"][envs_idx] = xs
 
-    def _apply_image_augmentation(self, im: th.Tensor) -> th.Tensor:
+        drawn = self._sample_energy_chain(n) | self._sample_glare(n)
+        for key, value in drawn.items():
+            self._aug_profile[key][envs_idx] = value
+        self._episode_steps[envs_idx] = 0
+
+    def _sample_energy_chain(self, n: int) -> dict[str, th.Tensor]:
+        """[n] activity, links, width [px], grey level, swing; [n, 2, 3] end offsets, bulges and swing directions [m]."""
+        cfg = self._cfg.energy_chain
+        dev = self.device
+        if cfg.prob <= 0.0:
+            return {}
+        # sideways in the top-down scene camera: the bulges and the swing are mostly horizontal
+        flat = th.tensor([1.0, 1.0, 0.3], device=dev)
+        bulge = F.normalize(th.randn(n, 1, 3, device=dev) * flat, dim=-1)
+        # both control points to the same side, the curve is a loop and not a wave
+        bulge = bulge + 0.4 * th.randn(n, 2, 3, device=dev) * flat
+        swing = F.normalize(th.randn(n, 1, 3, device=dev) * flat, dim=-1)
+        return {
+            "chain_active": th.rand(n, device=dev) < cfg.prob,
+            "chain_start": th.randint(len(cfg.start_links), (n,), device=dev),
+            "chain_end": th.randint(len(cfg.end_links), (n,), device=dev),
+            "chain_offset": (2 * th.rand(n, 2, 3, device=dev) - 1) * cfg.offset,
+            "chain_bulge": bulge * _uniform(cfg.bulge, (n, 1, 1), dev),
+            "chain_swing": swing * cfg.swing * th.rand(n, 1, 1, device=dev),
+            "chain_frequency": 2 * th.pi / _uniform(cfg.swing_period_steps, (n,), dev),
+            "chain_phase": 2 * th.pi * th.rand(n, device=dev),
+            "chain_width": th.randint(cfg.width[0], cfg.width[1] + 1, (n,), device=dev),
+            "chain_value": _uniform(cfg.value, (n,), dev),
+        }
+
+    def _apply_energy_chain(self, im: th.Tensor, camera: int) -> th.Tensor:
+        cfg = self._cfg.energy_chain
+        prof = self._aug_profile
+        name = IMAGE_MODALITIES[camera].value
+        if name not in cfg.cameras or not prof["chain_active"].any():
+            return im
+        N, _C, H, W = im.shape
+        links = self._env.get_robot_link_positions([*cfg.start_links, *cfg.end_links])
+        envs = th.arange(N, device=im.device)
+        ends = th.stack(
+            [
+                links[envs, prof["chain_start"]],
+                links[envs, len(cfg.start_links) + prof["chain_end"]],
+            ],
+            dim=1,
+        )
+        ends = ends + prof["chain_offset"]  # [N, 2, 3]
+        angle = prof["chain_frequency"] * self._episode_steps + prof["chain_phase"]
+        thirds = th.lerp(
+            ends[:, :1],
+            ends[:, 1:],
+            th.tensor([1 / 3, 2 / 3], device=im.device)[:, None],
+        )
+        # a cubic Bezier curve bulges by 3 / 4 of its control points' displacement
+        sideways = (
+            prof["chain_bulge"] + th.sin(angle)[:, None, None] * prof["chain_swing"]
+        )
+        controls = thirds + 4 / 3 * sideways
+        t = th.linspace(0, 1, ENERGY_CHAIN_PIECES + 1, device=im.device)[None, :, None]
+        points = (
+            (1 - t) ** 3 * ends[:, :1]
+            + 3 * (1 - t) ** 2 * t * controls[:, :1]
+            + 3 * (1 - t) * t**2 * controls[:, 1:]
+            + t**3 * ends[:, 1:]
+        )
+        transform, fov, (width, height) = self._env.get_camera_view(CameraName(name))
+        pixels, in_front = project_points(transform, points, fov, width, height)
+        pixels = pixels * th.tensor([W / width, H / height], device=im.device)
+        distance = _distance_to_segments(pixels[:, :-1], pixels[:, 1:], H, W)
+        distance = distance.masked_fill(
+            ~(in_front[:, :-1] & in_front[:, 1:])[:, :, None, None], th.inf
+        ).amin(dim=1)
+        on = (distance <= prof["chain_width"][:, None, None] / 2) & prof[
+            "chain_active"
+        ][:, None, None]
+        return th.where(on.unsqueeze(1), prof["chain_value"][:, None, None, None], im)
+
+    def _sample_glare(self, n: int) -> dict[str, th.Tensor]:
+        """[n, P, H, W] the light added to each camera's image (P cameras), zeros where there is none."""
+        cfg = self._cfg.glare
+        dev = self.device
+        W, H = self.image_resolution
+        cameras = len(IMAGE_MODALITIES)
+        if cfg.prob <= 0.0:
+            return {}
+        rows = th.arange(H, device=dev) / H
+        cols = th.arange(W, device=dev) / W
+        light = th.zeros(n, cameras, H, W, device=dev)
+        # the streaks: a gain per row, fading sideways from a random column
+        rows_gain = th.rand(n, cameras, H, 1, device=dev)
+        centre = _uniform([-0.2, 1.2], (n, cameras, 1, 1), dev)
+        spread = _uniform([0.15, 0.8], (n, cameras, 1, 1), dev)
+        fade = th.exp(-(((cols - centre) / spread) ** 2) / 2)
+        active = th.rand(n, cameras, 1, 1, device=dev) < cfg.prob
+        background = (rows < cfg.background_share).view(1, 1, H, 1)
+        # the grooves: about a row per period, as dark over the whole width
+        groove = th.rand(n, cameras, 1, 1, device=dev) < cfg.prob
+        period = _uniform(cfg.groove_period, (n, cameras, 1, 1), dev)
+        row = th.arange(H, device=dev).view(1, 1, H, 1)
+        phase = (row / period + th.rand(n, cameras, 1, 1, device=dev)) % 1.0
+        depth = (1.0 - (phase - 0.5).abs() * period).clamp(0.0, 1.0)
+        light -= (groove * background * depth) * _uniform(
+            cfg.grooves, (n, cameras, 1, 1), dev
+        )
+        light += (active * background * rows_gain * fade) * _uniform(
+            cfg.streaks, (n, cameras, 1, 1), dev
+        )
+        # the patches: elongated Gaussians in random directions
+        active = th.rand(n, cameras, 1, 1, device=dev) < cfg.prob
+        number = th.randint(1, cfg.patches + 1, (n, cameras, 1, 1), device=dev)
+        for k in range(cfg.patches):
+            shape = (n, cameras, 1, 1)
+            x = cols.view(1, 1, 1, W) - th.rand(shape, device=dev)
+            y = rows.view(1, 1, H, 1) - th.rand(shape, device=dev)
+            turn = th.pi * th.rand(shape, device=dev)
+            along = x * turn.cos() + y * turn.sin()
+            across = y * turn.cos() - x * turn.sin()
+            size = _uniform(cfg.patch_size, shape, dev)
+            thin = _uniform([0.3, 1.0], shape, dev)
+            blob = th.exp(-((along / size) ** 2 + (across / (size * thin)) ** 2) / 2)
+            light += (active & (k < number)) * blob * _uniform(cfg.patch, shape, dev)
+        return {"glare": light}
+
+    def _apply_glare(self, im: th.Tensor, camera: int) -> th.Tensor:
+        if IMAGE_MODALITIES[camera].value not in self._cfg.glare.cameras:
+            return im
+        return (im + self._aug_profile["glare"][:, camera : camera + 1]).clamp(0.0, 1.0)
+
+    def _apply_image_augmentation(self, im: th.Tensor, camera: int) -> th.Tensor:
         aug = self._cfg
         if not aug.enabled:
             return im
@@ -154,6 +322,10 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
             if prof:
                 return prof[key].view(shape)
             return (th.rand(shape, device=device) * 2.0 - 1.0) * getattr(aug, key)
+
+        # -- Uneven light, before the camera's photometric changes --
+        if prof and aug.glare.prob > 0.0:
+            im = self._apply_glare(im, camera)
 
         # -- Brightness --
         b_delta = sample_magnitude("brightness_jitter", (N, 1, 1, 1))
@@ -190,6 +362,10 @@ class VisionAugEnvWrapper(BaseEnvWrapper):
                 im, kernel_size=aug.blur_kernel_size, sigma=aug.blur_sigma
             )
             im = th.where(blur_active.view(N, 1, 1, 1), blurred, im)
+
+        # -- Energy chain --
+        if prof and aug.energy_chain.prob > 0.0:
+            im = self._apply_energy_chain(im, camera)
 
         # -- Cutout --
         if aug.cutout.prob > 0.0 or (prof and prof["cutout_active"].any()):

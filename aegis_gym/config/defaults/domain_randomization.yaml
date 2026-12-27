@@ -15,6 +15,30 @@ image_aug:
         prob: 0.3
         min_size: 4
         max_size: 12
+    # the black energy chain along the arm: a swinging curve between two links, per episode, the sim only
+    energy_chain:
+        prob: 0.0
+        cameras: ["cam_scene"]
+        start_links: ["forearm_link", "wrist_1_link"]
+        end_links: ["wrist_3_link", "tool_mount_link"]
+        offset: 0.08  # [m], +- per axis from the links' origins
+        bulge: [0.05, 0.22]  # [m], sideways
+        swing: 0.06  # [m], up to this amplitude
+        swing_period_steps: [50, 150]
+        width: [5, 10]  # [px]
+        value: [0.0, 0.15]  # the grey level
+    # uneven light, constant over the episode: dark grooves of the aluminium profiles and streaks of light behind the
+    # table's edge, soft patches anywhere
+    glare:
+        prob: 0.0  # of each of the three, drawn separately
+        grooves: [0.1, 0.45]  # subtracted from the [0, 1] image
+        groove_period: [2.5, 6.0]  # [rows]
+        cameras: ["cam_scene"]
+        background_share: 0.53  # of the image height, from the top
+        streaks: [-0.2, 0.6]  # added to the [0, 1] image
+        patches: 3  # 1..patches
+        patch: [-0.25, 0.3]  # added
+        patch_size: [0.06, 0.3]  # sigma / the image side
 pd_gains:
     enabled: True
     kp_noise: 0.10

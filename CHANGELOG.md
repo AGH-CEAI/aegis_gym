@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Image augmentation closer to the real station, off by default (`dr.image_aug.energy_chain`, `dr.image_aug.glare`): the black energy chain along the arm (a swinging curve between two of the robot's links, simulation only) and uneven light (the dark grooves of the aluminium profiles behind the table, streaks of light on them, soft bright or dark patches), both drawn per episode.
 - [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added Peg-in-Hole environment with admittance control, EMA-smoothed actions and force observation, staged reward, termination on success and domain randomization, with its PPO preset and an oracle smoke run script.
 - [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added attaching an object to the TCP (simulation only); its contacts count into the F/T reading.
 - [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added per env object friction randomization.
@@ -39,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 ### Fixed
 
+- The per-episode image augmentation is redrawn when an environment resets an ended episode itself (it kept the first one for the whole training), and `VisionAugEnvWrapper.get_observations()` augments the images once instead of twice.
 - [PR-195](https://github.com/AGH-CEAI/aegis_gym/pull/195) - `--resume --load-bc-task-id`, `eval.py --load-bc-task-id` and `--preview-checkpoints -a bc` find the BC checkpoints of the ClearML task (`checkpoint_<N>`, they looked for `model_<N>`).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -`GenesisManipulator._tare_envs()` now records per-env gravity-at-bias via `BaseManipulator.note_ft_bias_pose(mask=...)`, fixing a `-13.33 N` false gravity offset in `get_ft_wrench_compensated()` after admittance activation.
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -Fixed in-place mutation of `RobotCfg.default_arm_dof` during `GenesisManipulator._setup_config()`.

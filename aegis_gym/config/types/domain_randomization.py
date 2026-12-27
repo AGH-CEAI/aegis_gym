@@ -11,6 +11,50 @@ class CutoutCfg(BaseCfg):
 
 
 @dataclass(slots=True, frozen=True)
+class EnergyChainCfg(BaseCfg):
+    """
+    The black energy chain along the robot's arm in the images, without its physics: a cubic Bezier curve from
+    one of the `start_links` to one of the `end_links` that bulges sideways by `bulge` and swings; its shape is
+    drawn per episode, its ends move with the links. The sim only (privileged poses).
+    """
+
+    prob: float = 0.0  # per episode
+    cameras: list[str] = field(default_factory=lambda: ["cam_scene"])
+    start_links: list[str] = field(
+        default_factory=lambda: ["forearm_link", "wrist_1_link"]
+    )
+    end_links: list[str] = field(
+        default_factory=lambda: ["wrist_3_link", "tool_mount_link"]
+    )
+    offset: float = 0.08  # [m], +- per axis from the links' origins
+    bulge: list[float] = field(default_factory=lambda: [0.05, 0.22])  # [m]
+    swing: float = 0.06  # [m], up to this amplitude
+    swing_period_steps: list[int] = field(default_factory=lambda: [50, 150])
+    width: list[int] = field(default_factory=lambda: [5, 10])  # [px]
+    value: list[float] = field(default_factory=lambda: [0.0, 0.15])  # the grey level
+
+
+@dataclass(slots=True, frozen=True)
+class GlareCfg(BaseCfg):
+    """
+    Uneven light in the images, constant over the episode: the aluminium profiles behind the table's edge
+    (dark horizontal grooves), streaks of light on them (their brightness changes from row to row and fades
+    sideways) and soft bright or dark patches anywhere (reflections, shadows).
+    """
+
+    prob: float = 0.0  # per episode, of each of the three (drawn separately)
+    grooves: list[float] = field(default_factory=lambda: [0.1, 0.45])  # subtracted
+    groove_period: list[float] = field(default_factory=lambda: [2.5, 6.0])  # [rows]
+    cameras: list[str] = field(default_factory=lambda: ["cam_scene"])
+    # the background's part of the image from the top, 0: no streaks
+    background_share: float = 0.53
+    streaks: list[float] = field(default_factory=lambda: [-0.2, 0.6])  # added
+    patches: int = 3  # 1..patches
+    patch: list[float] = field(default_factory=lambda: [-0.25, 0.3])  # added
+    patch_size: list[float] = field(default_factory=lambda: [0.06, 0.3])  # sigma / side
+
+
+@dataclass(slots=True, frozen=True)
 class ImageAugCfg(ToggleCfg):
     per_episode_aug: bool = True
     brightness_jitter: float = 0.25
@@ -22,6 +66,8 @@ class ImageAugCfg(ToggleCfg):
     blur_kernel_size: int = 3
     blur_sigma: float = 0.8
     cutout: CutoutCfg = field(default_factory=CutoutCfg)
+    energy_chain: EnergyChainCfg = field(default_factory=EnergyChainCfg)
+    glare: GlareCfg = field(default_factory=GlareCfg)
 
 
 @dataclass(slots=True, frozen=True)
