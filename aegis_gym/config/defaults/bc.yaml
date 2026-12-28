@@ -44,6 +44,8 @@ algorithm:
   symmetry_cfg: null
 # network architecture
 policy:
+  # the student's cameras, e.g. ["cam_scene"]; empty: all of the env
+  cameras: []
   # TODO(issue#120) load config from clearml-model-id (currently only from clearml-task-id)
   encoder_type: "shared_cnn"  # shared_cnn, per_camera_cnn, autoencoder
   fusion_type: "linear"  # linear, attention_vector, attention_spatial

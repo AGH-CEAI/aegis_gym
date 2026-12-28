@@ -36,6 +36,7 @@ def _stepping_env(success: list[bool], off_table: list[bool]) -> PushTEnv:
     env.episode_length_buf = th.zeros(NUM_ENVS, dtype=th.long)
     env.success_thresh = 0.9
     env.terminate_on_success = True
+    env.success_hold_steps = 0
     env.reward_functions, env.reward_scales, env.episode_sums = {}, {}, {}
     env.track_tee_contact = False
     env.action_squash, env.action_squash_beta = "clip", 5.0
@@ -142,6 +143,7 @@ def test_push_t_reset_reports_the_ended_episodes_metrics():
     env.episode_sums, env.extras = {}, {}
     env.track_tee_contact = False
     # the last step of the ended episodes (envs 0 and 1)
+    env.success_hold_steps = 0
     env.success_buf = th.tensor([True, False, False])
     env.tee_off_table_buf = th.tensor([False, True, False])
     env.intersection_ratio = th.tensor([0.95, 0.15, 0.5])
@@ -622,3 +624,77 @@ def test_goal_pose_error_is_the_students_only_and_constant_in_an_episode():
     again = env._observe_planar_goal_pose()
     assert th.allclose(again[:10, :2], th.tensor([0.47, 0.0]))
     assert th.equal(again[10:], seen[10:])
+
+
+def _holding_env(hold_steps: int) -> PushTEnv:
+    env = _stepping_env(success=[False] * NUM_ENVS, off_table=[False] * NUM_ENVS)
+    env.max_episode_length = 100
+    env.policy_dt = 0.04
+    env.success_hold_steps = hold_steps
+    env.goal_held_steps = th.zeros(NUM_ENVS)
+    env.last_goal_held_steps = th.zeros(NUM_ENVS)
+    env.goal_reached = th.zeros(NUM_ENVS, dtype=th.bool)
+    env.reward_functions = {
+        "goal_hold": env._reward_goal_hold,
+        "goal_action_l2": env._reward_goal_action_l2,
+    }
+    env.reward_scales = {"goal_hold": env.policy_dt, "goal_action_l2": -1.0}
+    env.episode_sums = {name: th.zeros(NUM_ENVS) for name in env.reward_scales}
+    return env
+
+
+def _hold_steps(env: PushTEnv, at_goal: list[list[bool]], action: float = 0.0) -> list:
+    """The reward and the ended episodes of every step, the tee at the goal as given."""
+    steps = []
+    for tee in at_goal:
+        env._tee_projection_to_goal_intersection = lambda tee=tee: th.tensor(
+            tee
+        ).float()
+        _, reward, dones, extras = env._step(th.full((NUM_ENVS, 2), action))
+        steps.append((reward.tolist(), dones.tolist(), extras["success"].tolist()))
+    return steps
+
+
+def test_the_success_needs_the_tee_at_the_goal_for_the_whole_hold():
+    env = _holding_env(hold_steps=3)
+    # env 0 stays, env 1 leaves the goal once, env 2 never reaches it
+    steps = _hold_steps(
+        env,
+        [[True, True, False], [True, False, False], [True, True, False]],
+    )
+    assert [s[2] for s in steps] == [[False] * 3, [False] * 3, [True, False, False]]
+    assert [s[1] for s in steps] == [[False] * 3, [False] * 3, [True, False, False]]
+    assert env.goal_reached[1:].tolist() == [True, False]
+
+
+def test_the_hold_reward_sums_up_to_one_and_is_lost_when_the_tee_leaves():
+    env = _holding_env(hold_steps=4)
+    rewards = [
+        s[0]
+        for s in _hold_steps(
+            env,
+            [
+                [True, True, False],
+                [True, True, False],
+                [True, False, False],
+                [True, False, False],
+            ],
+        )
+    ]
+    total = th.tensor(rewards).sum(dim=0)
+    assert total.tolist() == pytest.approx([1.0, 0.0, 0.0])
+    assert rewards[2][1] == pytest.approx(-0.5)
+
+
+def test_the_braking_cost_only_with_the_tee_at_the_goal():
+    env = _holding_env(hold_steps=10)
+    ((reward, _, _),) = _hold_steps(env, [[True, False, False]], action=0.5)
+    # +0.1 of the hold, -(0.5^2 + 0.5^2) of the action
+    assert reward == pytest.approx([0.1 - 0.5, 0.0, 0.0])
+
+
+def test_without_the_hold_reaching_the_goal_is_a_success():
+    env = _holding_env(hold_steps=0)
+    ((reward, dones, success),) = _hold_steps(env, [[True, False, False]])
+    assert reward == [0.0, 0.0, 0.0]
+    assert dones == success == [True, False, False]

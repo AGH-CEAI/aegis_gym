@@ -186,6 +186,7 @@ class PushTEnv(BaseEnv):
         self.tcp_workspace_x = list(env_dict["tcp_workspace_x"])
         self.tcp_workspace_y = list(env_dict["tcp_workspace_y"])
         self.terminate_on_success = env_dict["terminate_on_success"]
+        self.success_hold_steps = round(env_dict["success_hold_s"] / self.policy_dt)
         self.control = env_dict["control"]
         if self.control not in ("velocity", "admittance"):
             raise ValueError(
@@ -219,6 +220,12 @@ class PushTEnv(BaseEnv):
                 "tcp_approach": 1.0,
                 # one-off bonus when the tee reaches the goal
                 "success_bonus": 10.0,
+                # with `success_hold_s`: the change of the held share of that time, +1 in total for a complete
+                # hold, all of it lost when the tee leaves the goal (a potential: no gain from coming back)
+                "goal_hold": 0.0,
+                # ||a_t||^2 of the policy's (clipped) actions while the tee is at the goal: a negative scale
+                # brakes the robot there
+                "goal_action_l2": 0.0,
                 # ||a_t - a_t-1||^2 of the policy's (clipped) actions, an episode's first step excluded; a
                 # negative scale penalizes chattering, bang-bang actions (CAPS-like temporal smoothness)
                 "action_rate": 0.0,
@@ -260,6 +267,8 @@ class PushTEnv(BaseEnv):
             # the episodes' contact share and breaks in the episode metrics, also without the contact rewards
             "log_tee_contact": False,
             "success_intersection_thresh": 0.90,
+            # [s] the tee has to stay at the goal this long without a break to be a success (0: reaching it is enough)
+            "success_hold_s": 0.0,
             "terminate_on_success": True,
             # [m] scale of the distances in the progress rewards
             "pose_dist_scale": 0.05,
@@ -592,6 +601,11 @@ class PushTEnv(BaseEnv):
         self.last_tcp_dist = th.zeros_like(self.pose_dist)
         self.success_buf = th.zeros(self.num_envs, dtype=th.bool, device=self.device)
         self.tee_off_table_buf = th.zeros_like(self.success_buf)
+        self.tee_at_goal = th.zeros_like(self.success_buf)
+        # the steps the tee has been at the goal without a break, and whether it was there in this episode
+        self.goal_held_steps = th.zeros_like(self.pose_dist)
+        self.last_goal_held_steps = th.zeros_like(self.pose_dist)
+        self.goal_reached = th.zeros_like(self.success_buf)
         self.actions = th.zeros(self.num_envs, 2, device=self.device, dtype=th.float32)
         self.last_actions = th.zeros_like(self.actions)
         self.tee_contact = th.zeros_like(self.success_buf)
@@ -653,6 +667,13 @@ class PushTEnv(BaseEnv):
             "final_coverage": self.intersection_ratio[envs_idx],
             "final_pose_dist_cm": 100 * self.pose_dist[envs_idx],
         }
+        if self.success_hold_steps > 0:
+            self.extras["episode"]["goal_reached_rate"] = self.goal_reached[
+                envs_idx
+            ].float()
+            self.goal_reached[envs_idx] = False
+            self.goal_held_steps[envs_idx] = 0.0
+            self.last_goal_held_steps[envs_idx] = 0.0
         if self.track_tee_contact:
             self.extras["episode"]["tee_contact_share"] = (
                 self.tee_contact_steps[envs_idx] / episode_steps
@@ -795,7 +816,8 @@ class PushTEnv(BaseEnv):
             self._scene.step()
 
         self.intersection_ratio = self._tee_projection_to_goal_intersection()
-        self.success_buf = self.intersection_ratio >= self.success_thresh
+        self.tee_at_goal = self.intersection_ratio >= self.success_thresh
+        self.success_buf = self._update_success()
         # copies, the buffers are cleared in place by the reset below
         self.extras["success"] = self.success_buf.clone()
         self.pose_dist = self._tee_to_goal_pose_distance()
@@ -813,6 +835,8 @@ class PushTEnv(BaseEnv):
 
         self.last_pose_dist = self.pose_dist.clone()
         self.last_tcp_dist = self.tcp_dist.clone()
+        if self.success_hold_steps > 0:
+            self.last_goal_held_steps = self.goal_held_steps.clone()
         self.last_actions = actions.clone()
         if self.track_tee_contact:
             self.last_tee_contact = self.tee_contact.clone()
@@ -927,6 +951,18 @@ class PushTEnv(BaseEnv):
         # overlap between warped tee footprint and the fixed goal footprint
         intersection = (final_render & self._tee_mask.unsqueeze(0)).sum(dim=(-1, -2))
         return intersection.float() / self._goal_area
+
+    def _update_success(self) -> th.Tensor:
+        """[N] the tee reached the goal, or with `success_hold_s` has stayed there that long without a break."""
+        if self.success_hold_steps == 0:
+            return self.tee_at_goal.clone()
+        self.goal_held_steps = th.where(
+            self.tee_at_goal,
+            self.goal_held_steps + 1,
+            th.zeros_like(self.goal_held_steps),
+        )
+        self.goal_reached |= self.tee_at_goal
+        return self.goal_held_steps >= self.success_hold_steps
 
     def _is_episode_complete(self) -> th.Tensor:
         time_out_buf = self.episode_length_buf > self.max_episode_length
@@ -1100,6 +1136,15 @@ class PushTEnv(BaseEnv):
     def _reward_action_l2(self) -> th.Tensor:
         return self._action_l2_weight() * (self.actions**2).sum(dim=-1)
 
+    def _reward_goal_hold(self) -> th.Tensor:
+        if self.success_hold_steps == 0:
+            return th.zeros_like(self.pose_dist)
+        change = self.goal_held_steps - self.last_goal_held_steps
+        return change / self.success_hold_steps / self.policy_dt
+
+    def _reward_goal_action_l2(self) -> th.Tensor:
+        return self.tee_at_goal * (self.actions**2).sum(dim=-1)
+
     def _reward_action_rate(self) -> th.Tensor:
         change = ((self.actions - self.last_actions) ** 2).sum(dim=-1)
         # no previous action at an episode's first step
@@ -1144,7 +1189,7 @@ class PushTEnv(BaseEnv):
         self.tee_contact_breaks += broken.float()
 
     def _reward_tee_contact(self) -> th.Tensor:
-        paid = self.tee_contact & ~self.success_buf
+        paid = self.tee_contact & ~self.tee_at_goal
         if self.tee_contact_productive:
             paid = paid & (self.pose_dist < self.last_pose_dist)
         return paid.float()
@@ -1153,7 +1198,7 @@ class PushTEnv(BaseEnv):
         ramp = (self.tee_contact_run / self.tee_contact_streak_steps).clamp(max=1.0)
         paid = (
             self.tee_contact
-            & ~self.success_buf
+            & ~self.tee_at_goal
             & (self.pose_dist < self.last_pose_dist)
         )
         return ramp * paid.float()

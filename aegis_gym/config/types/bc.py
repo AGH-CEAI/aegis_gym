@@ -151,6 +151,8 @@ class PolicyBCCfg(BaseCfg):
     # the student's non-image inputs, the env's state terms concatenated in this order (see
     # `BaseEnv.get_state_obs()`); empty for an image-only student
     state_obs: list[str] = field(default_factory=lambda: ["tcp_pose"])
+    # the student's cameras, of the env's `IMAGE_MODALITIES` in their order (e.g. ["cam_scene"]); empty: all of them
+    cameras: list[str] = field(default_factory=list)
     memory: MemoryCfg = field(default_factory=MemoryCfg)
     latent_predictor: LatentPredictorCfg = field(default_factory=LatentPredictorCfg)
     # a decoder of the tee's planar pose (x, y in dm, sin / cos yaw) from the action head's input (the

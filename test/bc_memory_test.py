@@ -8,13 +8,19 @@ import torch as th
 import yaml
 
 import aegis_gym.config
-from aegis_gym.config.types import MemoryCfg, Modality, PolicyBCCfg
+from aegis_gym.config.types import (
+    IMAGE_MODALITIES,
+    MemoryCfg,
+    Modality,
+    PolicyBCCfg,
+)
 from aegis_gym.runners.bc_policy import (
     ExperienceBuffer,
     Policy,
     build_memory,
     latent_pose_errors,
     latent_pose_target,
+    student_cameras,
 )
 from aegis_gym.runners.bc_runner import BehaviorCloningRunner
 from aegis_gym.runners.policy_preview import make_visual_bc_policy
@@ -306,6 +312,44 @@ def test_inference_policy_carries_the_memory_and_resets_it_at_episode_starts():
 
     assert student.starts[0] == [True, True]
     assert counts == [[1, 1], [2, 2], [3, 1], [4, 2]]
+
+
+def _scene_only_cfg(cameras: list[str]) -> PolicyBCCfg:
+    data = yaml.safe_load(DEFAULT_BC_CFG.read_text())["policy"]
+    data |= {"action_head_state_obs_dim": None, "use_pose_head": False}
+    data["cameras"] = cameras
+    return PolicyBCCfg.from_dict(data)
+
+
+def test_a_student_of_one_camera_gets_only_its_image():
+    student = Policy(
+        cfg_policy=_scene_only_cfg(["cam_scene"]),
+        action_dim=2,
+        state_obs_dim=7,
+        num_cameras=1,
+        image_height=16,
+        image_width=16,
+        device=CPU,
+    ).eval()
+    env, asked = _CountingEnv(), []
+
+    def images(modalities) -> dict:
+        asked.append(list(modalities))
+        return {m: th.zeros(env.num_envs, 3, 16, 16) for m in modalities}
+
+    env.get_modality_observations = images
+    policy = make_visual_bc_policy(env=env, bc_policy=student, state_obs=["tcp_pose"])
+
+    assert policy(None).shape == (env.num_envs, 2)
+    assert asked == [[Modality.CAMERA_SCENE_RGB]]
+
+
+def test_the_cameras_of_a_student_are_all_by_default_and_checked():
+    assert student_cameras(_scene_only_cfg([])) == tuple(IMAGE_MODALITIES)
+    both = student_cameras(_scene_only_cfg(["cam_tool_left", "cam_scene"]))
+    assert both == (Modality.CAMERA_SCENE_RGB, Modality.CAMERA_TOOL_LEFT_RGB)
+    with pytest.raises(ValueError, match="cameras"):
+        student_cameras(_scene_only_cfg(["cam_front"]))
 
 
 def test_collection_carries_the_student_memory_and_stores_the_episode_starts():

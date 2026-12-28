@@ -37,6 +37,7 @@ from .bc_policy import (
     goal_planar_pose,
     latent_pose_errors,
     latent_pose_target,
+    student_cameras,
 )
 from .console_progress import TrainingProgress, format_duration, format_report
 from .latent_predictor import PredictorState
@@ -221,6 +222,8 @@ class BehaviorCloningRunner(BasePolicyRunner):
                 num_cameras = 2
             case _:
                 raise ValueError(f"Wrong camera setup: {self.env.get_cameras_setup()}")
+        if self.cfg_train.policy.cameras:
+            num_cameras = len(student_cameras(self.cfg_train.policy))
 
         rgb_shape = (num_cameras * 3, self.env.image_height, self.env.image_width)
         action_dim = self.env.num_actions
@@ -927,9 +930,10 @@ class BehaviorCloningRunner(BasePolicyRunner):
 
         # TODO(issue#134) observation should be created only in the environment code!
         def get_obs_vis() -> th.Tensor:
-            obs = self.env.get_modality_observations(modalities=IMAGE_MODALITIES)
+            cameras = getattr(self._policy, "image_modalities", IMAGE_MODALITIES)
+            obs = self.env.get_modality_observations(modalities=cameras)
 
-            return th.cat([obs[m] for m in IMAGE_MODALITIES], dim=1).float()
+            return th.cat([obs[m] for m in cameras], dim=1).float()
 
         sums = dict.fromkeys(
             (
@@ -1064,10 +1068,9 @@ class BehaviorCloningRunner(BasePolicyRunner):
         """
         if not getattr(self, "_store_clean_latents", False):
             return None
-        images = innermost_env(self.env).get_modality_observations(
-            modalities=IMAGE_MODALITIES
-        )
-        rgb = th.cat([images[m] for m in IMAGE_MODALITIES], dim=1).float()
+        cameras = getattr(self._policy, "image_modalities", IMAGE_MODALITIES)
+        images = innermost_env(self.env).get_modality_observations(modalities=cameras)
+        rgb = th.cat([images[m] for m in cameras], dim=1).float()
         return (self._ema_policy or self._policy).clean_features(rgb, state)
 
     def _student_step(

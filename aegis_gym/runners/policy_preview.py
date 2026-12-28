@@ -305,6 +305,12 @@ class VisualBCPolicy(LatentPosePolicy):
         self._env = innermost_env(env)
         self._student = bc_policy
         self._state_obs = state_obs
+        self._cameras = tuple(getattr(bc_policy, "image_modalities", IMAGE_MODALITIES))
+        if (
+            goal_estimator is not None
+            and Modality.CAMERA_SCENE_RGB not in self._cameras
+        ):
+            raise ValueError("The goal estimator needs the student's scene camera.")
         self._has_memory = bc_policy.has_memory
         self._has_decoder = bc_policy.latent_pose_head is not None
         self.latent_pose_frame = getattr(bc_policy, "latent_pose_frame", "world")
@@ -312,10 +318,8 @@ class VisualBCPolicy(LatentPosePolicy):
         self.latent_pose: th.Tensor | None = None
 
     def __call__(self, _obs: TensorDict) -> th.Tensor:
-        images = self._image_source.get_modality_observations(
-            modalities=IMAGE_MODALITIES
-        )
-        rgb = th.cat([images[m] for m in IMAGE_MODALITIES], dim=1).float()
+        images = self._image_source.get_modality_observations(modalities=self._cameras)
+        rgb = th.cat([images[m] for m in self._cameras], dim=1).float()
         state = self._get_state(images)
         latent = None
         if self._has_memory:

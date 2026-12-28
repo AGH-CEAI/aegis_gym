@@ -9,8 +9,10 @@ from torch import nn
 from aegis_gym.aux.geom import planar_pose, quat_to_z_euler
 from aegis_gym.aux.logging import get_logger
 from aegis_gym.config.types import (
+    IMAGE_MODALITIES,
     FusionCfg,
     MemoryCfg,
+    Modality,
     MultimodalCfg,
     PolicyBCCfg,
     VisionEncoderCfg,
@@ -325,6 +327,19 @@ class ResetLastLayerTarget(StrEnum):
         return ("action_head", "pose_head")
 
 
+def student_cameras(cfg_policy: PolicyBCCfg) -> tuple[Modality, ...]:
+    """The student's image modalities: its `cameras` in the order of `IMAGE_MODALITIES`, all of them by default."""
+    names = getattr(cfg_policy, "cameras", None)
+    if not names:
+        return tuple(IMAGE_MODALITIES)
+    unknown = set(names) - {m.value for m in IMAGE_MODALITIES}
+    if unknown or len(set(names)) != len(names):
+        raise ValueError(
+            f"The student's cameras {names} aren't distinct ones of {[m.value for m in IMAGE_MODALITIES]}."
+        )
+    return tuple(m for m in IMAGE_MODALITIES if m.value in names)
+
+
 class Policy(nn.Module):
     def __init__(
         self,
@@ -348,6 +363,8 @@ class Policy(nn.Module):
         self.device = device
         self._cfg = cfg_policy
         self.num_cameras = num_cameras
+        # the images of the `rgb_obs`, in this order
+        self.image_modalities = student_cameras(cfg_policy)
         self.encoder_type = self._cfg.encoder_type
         self.fusion_type = self._cfg.fusion_type
         self.use_pose_head = self._cfg.use_pose_head
