@@ -522,3 +522,47 @@ def test_clean_consistency_pairs_pulls_augmented_towards_clean():
     loss = sym.compute_loss(actor, Batch(), 4)
     expected = (obs["z_scene"].float().flatten(1)[:, :6] ** 2).mean()
     assert th.isclose(loss, expected)
+
+
+def test_camera_delay_gives_the_actor_the_maps_of_k_steps_ago():
+    from aegis_gym.envs.camera_delay import CameraDelay
+
+    env, _ = _fake_env("attention_pool", n=2)
+    env._camera_delay = CameraDelay(num_envs=2, min_steps=2, max_steps=2, device="cpu")
+    env._camera_delay.reset(th.arange(2))
+    groups = ["z_scene", "z_tool_left", "z_tool_right"]
+    seen = []
+    for t in range(4):
+        if t:
+            env._camera_delay.advance()
+        _, obs = _fake_env("attention_pool", n=2)  # new frames every step
+        env.extras = {"observations": {}}
+        td = env._format_rslrl_observations(env._build_agent_observations(obs))
+        undelayed = env._camera_model(
+            th.cat([obs[CAMERA_MODALITIES[c]] for c in env._cameras])
+            .mul(255)
+            .round()
+            .to(th.uint8)
+        ).chunk(3)
+        seen.append([u.clone() for u in undelayed])
+        src = max(t - 2, 0)  # the history starts at the first frame
+        for group, z in zip(groups, seen[src], strict=True):
+            th.testing.assert_close(td[group], z.to(td[group].dtype))
+        assert td["policy"].shape == (2, 7)  # the TCP pose stays current
+        assert not td["z_scene"].is_inference()
+
+
+def test_camera_delay_is_off_by_default_and_on_the_real_robot():
+    from aegis_gym.envs.reacher_vffe_env import (
+        DEFAULT_CAMERA_ENCODER,
+        build_camera_delay,
+    )
+
+    assert build_camera_delay(DEFAULT_CAMERA_ENCODER, 2, "cpu") is None
+    assert build_camera_delay({}, 2, "cpu") is None  # a config stored before the option
+    cfg = {"delay_steps": [0, 3]}
+    delay = build_camera_delay(cfg, 2, "cpu")
+    assert (delay.num_envs, delay.min_steps, delay.max_steps) == (2, 0, 3)
+    assert build_camera_delay(cfg, 2, "cpu", is_real_robot=True) is None
+    with pytest.raises(ValueError):
+        build_camera_delay({"delay_steps": [1, 0]}, 2, "cpu")
