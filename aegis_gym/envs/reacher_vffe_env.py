@@ -18,6 +18,12 @@ the RGB frame through the gRPC bridge), so the policy is deployed unchanged. The
 * ``pca_stats`` / ``pca_dim``: optional fixed channel projection ``C -> d`` before the readout (the camera-side
   compression of the VFFE paper, a 1x1 convolution that also compiles into the OAK-D blob).
 * ``precision``: ``fp16`` as on the OAK-D NPU (RVC2), or ``fp32``.
+* ``delay_steps``: camera latency ``[min, max]`` in control steps (``CameraDelay``): every env draws its delay at each
+  reset and the actor gets the camera features of that many steps ago, while the TCP pose and the critic's state stay
+  current, as on the robot. ``[0, 3]`` randomizes the latency in training (the OAK-D delivers its features ~105 ms =
+  2.6 steps late), ``[k, k]`` evaluates a trained policy at a fixed delay; ``[0, 0]`` (default) and the real robot:
+  off. ``eval.py`` takes the training's value with its env config: override it with
+  ``--env-dict '{"camera_encoder": {"delay_steps": [0, 0]}}'``.
 """
 
 import math
@@ -31,6 +37,8 @@ from aegis_gym.config.types import Control, ExpConfig, Modality
 from aegis_gym.envs.objects import BaseBox, ObjectProperties, ObjectType
 from aegis_gym.envs.utils.image_aug import PerCameraImageAugmenter
 
+from .base_env import StepReturn
+from .camera_delay import CameraDelay
 from .reacher_env import ReacherEnv
 from .registry import register_env
 from .scene import BaseScene
@@ -57,6 +65,10 @@ DEFAULT_CAMERA_ENCODER = {
     # also emit the un-augmented feature maps as groups ``zc_<camera>`` (for the consistency loss, see
     # ``clean_consistency_pairs``); the policy still acts on the augmented ``z_<camera>``
     "clean_maps": False,
+    # camera latency in control steps [min, max]: every env draws its delay at each reset and the policy gets the
+    # camera features of that many steps ago (see ``CameraDelay``); [0, 3] randomizes it in training, [k, k] is a fixed
+    # delay (the latency test of a trained policy). Off on the real robot, whose cameras are late by themselves.
+    "delay_steps": [0, 0],
 }
 
 
@@ -116,6 +128,16 @@ class ChannelProjection(th.nn.Module):
         return th.nn.functional.conv2d(f.float(), self.weight, self.bias)
 
 
+def build_camera_delay(
+    cfg: dict, num_envs: int, device: th.device | str, is_real_robot: bool = False
+) -> CameraDelay | None:
+    """The camera latency of ``camera_encoder.delay_steps``, or ``None``: no delay configured, or the real robot."""
+    min_steps, max_steps = (int(d) for d in cfg.get("delay_steps") or (0, 0))
+    if is_real_robot or (min_steps, max_steps) == (0, 0):
+        return None
+    return CameraDelay(num_envs, min_steps, max_steps, device)
+
+
 def build_camera_model(cfg: dict) -> th.nn.Module:
     """Frozen encoder -> [channel projection] -> readout, in eval mode (the camera side of the VFFE pipeline)."""
     from enc_mem_dec.frozen import TorchvisionResNet
@@ -161,6 +183,7 @@ class ReacherVffeEnv(ReacherEnv):
     _clean_maps: bool = False
     _image_augmenter: PerCameraImageAugmenter | None = None
     _enable_scene_distractors: bool = False
+    _camera_delay: CameraDelay | None = None
 
     def __init__(self, scene: BaseScene, cfg: ExpConfig):
         cfg_encoder = {
@@ -183,6 +206,12 @@ class ReacherVffeEnv(ReacherEnv):
         if cfg_encoder["precision"] == "fp16":
             self._map_dtype = th.float16
         self._camera_model = build_camera_model(cfg_encoder).to(cfg.get_device())
+        self._camera_delay = build_camera_delay(
+            cfg_encoder,
+            num_envs=cfg.env_cfg.num_envs,
+            device=cfg.get_device(),
+            is_real_robot=is_real_robot,
+        )
         if cfg.dr_cfg.enabled and cfg.dr_cfg.image_aug.enabled and not is_real_robot:
             width, height = cfg.env_cfg.image_resolution
             self._image_augmenter = PerCameraImageAugmenter(
@@ -274,8 +303,15 @@ class ReacherVffeEnv(ReacherEnv):
             pose = th.where(active.unsqueeze(-1), on_pose, off_pose)
             box.set_pose(pose=pose, envs_idx=envs_idx)
 
+    def step(self, actions: th.Tensor) -> StepReturn:
+        if self._camera_delay is not None:
+            self._camera_delay.advance()
+        return super().step(actions)
+
     def reset_idx(self, envs_idx: th.Tensor, obj_pose: th.Tensor | None = None) -> None:
         super().reset_idx(envs_idx=envs_idx, obj_pose=obj_pose)
+        if self._camera_delay is not None:
+            self._camera_delay.reset(envs_idx)
         if obj_pose is None:
             if self._is_domain_randomized():
                 if self._image_augmenter is not None:
@@ -338,13 +374,18 @@ class ReacherVffeEnv(ReacherEnv):
         clean_frames = frames
         if self._image_augmenter is not None and self._image_augmenter.is_active:
             frames = self._image_augmenter(frames)
-        zs = self.encode(frames).clone().chunk(len(self._cameras))
+        z = self.encode(frames).clone()
+        if self._camera_delay is not None:
+            z = self._camera_delay.apply(z, key="z")
+        zs = z.chunk(len(self._cameras))
         if self._clean_maps:
-            zcs = (
-                self.encode(clean_frames).clone().chunk(len(self._cameras))
-                if frames is not clean_frames
-                else zs
-            )
+            if frames is not clean_frames:
+                zc = self.encode(clean_frames).clone()
+                if self._camera_delay is not None:
+                    zc = self._camera_delay.apply(zc, key="zc")
+                zcs = zc.chunk(len(self._cameras))
+            else:
+                zcs = zs
             for camera, zc in zip(self._cameras, zcs, strict=True):
                 self.extras["observations"][f"zc_{camera}"] = zc
         tcp_pose = (
