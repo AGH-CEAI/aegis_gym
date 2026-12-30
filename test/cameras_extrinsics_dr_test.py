@@ -5,6 +5,8 @@ import pytest
 import torch as th
 
 from aegis_gym.config.types import CameraName
+
+pytest.importorskip("genesis")  # not installed in the CI
 from aegis_gym.envs.scene.sim.genesis_scene import GenesisScene
 
 NUM_ENVS = 6
