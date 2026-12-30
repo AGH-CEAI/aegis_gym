@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Removed
 ### Fixed
 
+- [PR-207](https://github.com/AGH-CEAI/aegis_gym/pull/207) - The camera extrinsics randomization (`dr.cameras_extrinsics`) draws the camera poses per env, for the envs being reset only. The reset of any env redrew one pose for all the envs, so the cameras moved during the episodes of the training instead of keeping a constant offset.
 - [PR-195](https://github.com/AGH-CEAI/aegis_gym/pull/195) - `--resume --load-bc-task-id`, `eval.py --load-bc-task-id` and `--preview-checkpoints -a bc` find the BC checkpoints of the ClearML task (`checkpoint_<N>`, they looked for `model_<N>`).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -`GenesisManipulator._tare_envs()` now records per-env gravity-at-bias via `BaseManipulator.note_ft_bias_pose(mask=...)`, fixing a `-13.33 N` false gravity offset in `get_ft_wrench_compensated()` after admittance activation.
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) -Fixed in-place mutation of `RobotCfg.default_arm_dof` during `GenesisManipulator._setup_config()`.

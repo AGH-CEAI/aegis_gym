@@ -75,6 +75,8 @@ class GenesisScene(BaseScene):
         self._cameras: dict[CameraName, Camera] = {}
         self._cameras_modalities: dict[CameraName, tuple[CameraModality]] = {}
         self._dr_cam_base_offsets: dict[CameraName, np.ndarray] = {}
+        # The current (randomized) offsets of each env: [num_envs, 4, 4]
+        self._dr_cam_offsets: dict[CameraName, np.ndarray] = {}
         self._dr_cam_extrinsics_active: bool = self._cfg_dr.cameras_extrinsics.enabled
         self._setup_scene(cfg=cfg)
 
@@ -348,6 +350,14 @@ class GenesisScene(BaseScene):
             CameraName.CAMERA_TOOL_LEFT: offset_tool.copy(),
             CameraName.CAMERA_TOOL_RIGHT: offset_tool.copy(),
         }
+        self._reset_camera_offsets()
+
+    def _reset_camera_offsets(self) -> None:
+        """Sets the nominal camera offsets in all the envs (without moving the cameras)."""
+        self._dr_cam_offsets = {
+            name: np.repeat(offset[None], self.num_envs, axis=0)
+            for name, offset in self._dr_cam_base_offsets.items()
+        }
 
     def get_policy_dt(self) -> float:
         return self.policy_dt
@@ -356,7 +366,8 @@ class GenesisScene(BaseScene):
         self.manipulator.max_linear_speed = self._max_linear_speed
         self.manipulator.max_angular_speed = self._max_angular_speed
         self.manipulator.set_joints_pd_gains()
-        self._attach_cameras(offsets=self._dr_cam_base_offsets)
+        self._reset_camera_offsets()
+        self._attach_cameras(offsets=self._dr_cam_offsets)
         no_offset = th.zeros(self.num_envs, 6, device=self.device)
         self.manipulator.set_ft_residual_bias(no_offset)
         self.manipulator.set_ft_drift(rate=no_offset, walk_std=no_offset[0])
@@ -473,7 +484,11 @@ class GenesisScene(BaseScene):
                 self.gs_scene.step()
         self.update_state()
 
-    def _rand_cameras_extrinsics(self, _envs_idx: th.Tensor) -> None:
+    def _rand_cameras_extrinsics(self, envs_idx: th.Tensor) -> None:
+        """
+        Draws new camera offsets for the `envs_idx` only. The other envs keep theirs, so an offset is
+        constant during an episode, as the mounting error of a real camera.
+        """
         cam_cfg = self._cfg_dr.cameras_extrinsics
         if not (
             cam_cfg.enabled
@@ -482,7 +497,7 @@ class GenesisScene(BaseScene):
         ):
             return
 
-        perturbed_offsets: dict[CameraName, np.ndarray] = {}
+        idx = envs_idx.cpu().numpy()
         for cam_name, base_offset in self._dr_cam_base_offsets.items():
             if cam_name == CameraName.CAMERA_SCENE:
                 per_cam = cam_cfg.scene_cam
@@ -495,43 +510,33 @@ class GenesisScene(BaseScene):
                 raise ValueError(f"Wrong camera: {cam_name}")
 
             perturb = self._make_random_se3_perturbation(
-                per_cam.translation_std, per_cam.rotation_std_deg
+                len(idx), per_cam.translation_std, per_cam.rotation_std_deg
             )
-            perturbed_offsets[cam_name] = (base_offset @ perturb).astype(np.float32)
-        self._attach_cameras(offsets=perturbed_offsets)
+            self._dr_cam_offsets[cam_name][idx] = base_offset @ perturb
+        self._attach_cameras(offsets=self._dr_cam_offsets)
 
+    @staticmethod
     def _make_random_se3_perturbation(
-        self,
+        num: int,
         translation_std: float,
         rotation_std_deg: float,
     ) -> np.ndarray:
-        t = np.random.randn(3) * translation_std
-        angles = np.random.randn(3) * math.radians(rotation_std_deg)
-        rx, ry, rz = angles
-        Rx = np.array(
-            [
-                [1, 0, 0],
-                [0, math.cos(rx), -math.sin(rx)],
-                [0, math.sin(rx), math.cos(rx)],
-            ]
-        )
-        Ry = np.array(
-            [
-                [math.cos(ry), 0, math.sin(ry)],
-                [0, 1, 0],
-                [-math.sin(ry), 0, math.cos(ry)],
-            ]
-        )
-        Rz = np.array(
-            [
-                [math.cos(rz), -math.sin(rz), 0],
-                [math.sin(rz), math.cos(rz), 0],
-                [0, 0, 1],
-            ]
-        )
-        T = np.eye(4, dtype=np.float32)
-        T[:3, :3] = Rz @ Ry @ Rx
-        T[:3, 3] = t
+        """Returns [num, 4, 4] independent transforms: normal translations and Rz @ Ry @ Rx angles."""
+        angles = np.random.randn(num, 3) * math.radians(rotation_std_deg)
+        cx, cy, cz = np.cos(angles).T
+        sx, sy, sz = np.sin(angles).T
+        T = np.zeros((num, 4, 4), dtype=np.float32)
+        T[:, 0, 0] = cz * cy
+        T[:, 0, 1] = cz * sy * sx - sz * cx
+        T[:, 0, 2] = cz * sy * cx + sz * sx
+        T[:, 1, 0] = sz * cy
+        T[:, 1, 1] = sz * sy * sx + cz * cx
+        T[:, 1, 2] = sz * sy * cx - cz * sx
+        T[:, 2, 0] = -sy
+        T[:, 2, 1] = cy * sx
+        T[:, 2, 2] = cy * cx
+        T[:, :3, 3] = np.random.randn(num, 3) * translation_std
+        T[:, 3, 3] = 1.0
         return T
 
     def _rand_manipulator_max_speed(self, envs_idx: th.Tensor) -> None:
