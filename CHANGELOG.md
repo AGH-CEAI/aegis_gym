@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added Peg-in-Hole environment with admittance control, EMA-smoothed actions and force observation, staged reward, termination on success and domain randomization, with its PPO preset and an oracle smoke run script.
+- [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added attaching an object to the TCP (simulation only); its contacts count into the F/T reading.
+- [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added per env object friction randomization.
+- [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added parametric peg-in-hole assets (peg and board with holes of different clearances) and their generator script.
+- [PR-186](https://github.com/AGH-CEAI/aegis_gym/pull/186) - Added config option for the Genesis contact detection and solver settings (e.g. box-box collisions).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) - Configurable simulated admittance parameters in `robot.yaml` / `RobotCfg` (`admittance_mass`, `admittance_stiffness`, `admittance_damping_ratio`, `admittance_filter_coefficient`, `admittance_tracking_lag_s`, `admittance_humble_spring`, `admittance_substeps`) and per-env admittance compliance & tracking-lag domain randomization (`dr.admittance`).
 - [PR-198](https://github.com/AGH-CEAI/aegis_gym/pull/198) - Dynamic F/T sensor disturbance domain randomization (`dr.ft_sensor_dynamics`: viscous drag, position-dependent cable stiffness, correlated motion noise) and per-env dynamic object friction & mass randomization (`dr.object_physics`, e.g. Push-T tee).
 - [PR-194](https://github.com/AGH-CEAI/aegis_gym/pull/194) - The latent pose decoder in the goal's frame (`bc.policy.latent_pose_frame: goal`, default `world`): the target is the tee relative to the episode's goal (for the randomized goals); the experience buffer stores the goals' x, y, yaw, the training and the policy evaluation measure the errors in the same frame.

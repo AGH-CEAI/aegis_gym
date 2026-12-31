@@ -47,6 +47,7 @@ from .rl import (
     RLCfg,
 )
 from .robot import RobotCfg
+from .sim import SimCfg
 
 __all__ = [
     "CAMERAS_LINKS",
@@ -91,6 +92,7 @@ __all__ = [
     "RLCfg",
     "RobotCfg",
     "SceneCameraCfg",
+    "SimCfg",
     "ToggleCfg",
     "VisionEncoderCfg",
 ]

@@ -57,6 +57,12 @@ class BaseObject(ABC):
         """Set the object pose (for all envs)."""
         ...
 
+    def set_friction(self, friction: th.Tensor | None, envs_idx: th.Tensor) -> None:
+        """Simulation only; None restores the material's friction."""
+        raise NotImplementedError(
+            f"`{type(self).__name__}` doesn't support setting the friction."
+        )
+
 
 class BaseBox(BaseObject):
     """

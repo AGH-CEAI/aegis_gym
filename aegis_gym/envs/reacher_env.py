@@ -9,11 +9,11 @@ from aegis_gym.aux.geom import (
     transform_by_quat,
     transform_quat_by_quat,
 )
-from aegis_gym.aux.rand import rand_uniform
 from aegis_gym.config.types import CameraName, ExpConfig
 from aegis_gym.envs.base_env import BaseEnv, Modality, ResetReturn, StepReturn
 from aegis_gym.envs.manipulator import BaseManipulator
 from aegis_gym.envs.objects import BaseBox, ObjectProperties, ObjectType
+from aegis_gym.envs.peg_in_hole.utils import rand_uniform
 
 from .registry import register_env
 from .scene import BaseScene

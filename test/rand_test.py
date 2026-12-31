@@ -5,9 +5,9 @@ import pytest
 import torch as th
 
 from aegis_gym.aux.geom import transform_quat_by_quat
-from aegis_gym.aux.rand import hash_uniform, rand_uniform
 from aegis_gym.config.types import POLICY_PREVIEW_SEEDS
 from aegis_gym.envs import PushTEnv, ReacherEnv
+from aegis_gym.envs.peg_in_hole.utils import hash_uniform, rand_uniform
 
 # The draws of the `POLICY_PREVIEW_SEEDS`, scaled by 2^24. They define the policy preview scenes:
 # a change here means that the previews are no longer comparable with the earlier runs.
