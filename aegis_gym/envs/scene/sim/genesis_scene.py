@@ -18,6 +18,7 @@ from aegis_gym.config.types import (
     EnvCfg,
     ExpConfig,
     RobotCfg,
+    SceneCameraCfg,
     SimCfg,
 )
 from aegis_gym.config.types.sim import rigid_contact_to_genesis
@@ -28,6 +29,7 @@ from aegis_gym.envs.objects import (
     ObjectProperties,
     ObjectType,
 )
+from aegis_gym.envs.utils.camera_pose import scene_camera_offset
 
 from ..base_scene import BaseScene, RandomizationType
 
@@ -226,9 +228,20 @@ class GenesisScene(BaseScene):
         def_pos = (0.0, 0.0, 0.0)
         match cameras_setup:
             case CamerasSetup.DEFAULT:
+                scene_cam = self._cfg_env.scene_camera
                 self._setup_add_camera(
-                    scene=scene, name=CameraName.CAMERA_SCENE, pos=def_pos, fov=38
+                    scene=scene,
+                    name=CameraName.CAMERA_SCENE,
+                    pos=def_pos,
+                    fov=38 if scene_cam is None else scene_cam.fov,
                 )
+                if self._cfg_env.front_camera is not None:
+                    self._setup_add_camera(
+                        scene=scene,
+                        name=CameraName.CAMERA_FRONT,
+                        pos=def_pos,
+                        fov=self._cfg_env.front_camera.fov,
+                    )
                 self._setup_add_camera(
                     scene=scene, name=CameraName.CAMERA_TOOL_LEFT, pos=def_pos, fov=30
                 )
@@ -275,7 +288,7 @@ class GenesisScene(BaseScene):
         scene: gs.Scene,
         name: CameraName,
         pos: tuple[float, float, float],
-        fov: int,  # deg
+        fov: float,  # deg
         lookat: tuple[float, float, float] = (0.0, 0.0, 0.0),
         resolution: tuple | None = None,
         show_cameras_gui: bool = False,
@@ -305,6 +318,13 @@ class GenesisScene(BaseScene):
             ],
             dtype=np.float32,
         )
+        if self._cfg_env.scene_camera is None:
+            get_logger("GenesisScene").warning(
+                "env.scene_camera is not set: the scene camera is at its nominal URDF pose, "
+                "which doesn't match the real one"
+            )
+        else:
+            scene_offset_T = self._static_camera_offset(self._cfg_env.scene_camera)
         tool_offset_T = np.array(
             [
                 [1.0, 0.0, 0.0, 0.0],
@@ -315,15 +335,27 @@ class GenesisScene(BaseScene):
             dtype=np.float32,
         )
 
-        self._attach_cameras(
-            offsets={
-                CameraName.CAMERA_SCENE: scene_offset_T,
-                CameraName.CAMERA_TOOL_LEFT: tool_offset_T,
-                CameraName.CAMERA_TOOL_RIGHT: tool_offset_T,
-            }
+        offsets = {
+            CameraName.CAMERA_SCENE: scene_offset_T,
+            CameraName.CAMERA_TOOL_LEFT: tool_offset_T,
+            CameraName.CAMERA_TOOL_RIGHT: tool_offset_T,
+        }
+        if self._cfg_env.front_camera is not None:
+            offsets[CameraName.CAMERA_FRONT] = self._static_camera_offset(
+                self._cfg_env.front_camera
+            )
+        self._attach_cameras(offsets=offsets)
+        self._cache_camera_base_offsets(offsets)
+
+    def _static_camera_offset(self, cfg: SceneCameraCfg) -> np.ndarray:
+        """Offset from the scene camera's (static) link to a camera at the pose `cfg`."""
+        link = self.manipulator.get_robot_link(
+            link=CAMERAS_LINKS[CameraName.CAMERA_SCENE]
         )
-        self._cache_camera_base_offsets(
-            offset_scene=scene_offset_T, offset_tool=tool_offset_T
+        return scene_camera_offset(
+            cfg,
+            link_pos=link.get_pos().reshape(-1, 3)[0].cpu().numpy(),
+            link_quat=link.get_quat().reshape(-1, 4)[0].cpu().numpy(),
         )
 
     def _attach_cameras(self, offsets: dict[CameraName, np.ndarray]) -> None:
@@ -333,9 +365,7 @@ class GenesisScene(BaseScene):
             self._cameras[cam_name].attach(link, offset)
             self._cameras[cam_name].move_to_attach()
 
-    def _cache_camera_base_offsets(
-        self, offset_scene: np.ndarray, offset_tool: np.ndarray
-    ) -> None:
+    def _cache_camera_base_offsets(self, offsets: dict[CameraName, np.ndarray]) -> None:
         if not self._cfg_dr.enabled:
             return
         if self.cameras_setup != CamerasSetup.DEFAULT:
@@ -344,9 +374,7 @@ class GenesisScene(BaseScene):
             )
 
         self._dr_cam_base_offsets = {
-            CameraName.CAMERA_SCENE: offset_scene.copy(),
-            CameraName.CAMERA_TOOL_LEFT: offset_tool.copy(),
-            CameraName.CAMERA_TOOL_RIGHT: offset_tool.copy(),
+            name: offset.copy() for name, offset in offsets.items()
         }
 
     def get_policy_dt(self) -> float:
@@ -484,7 +512,7 @@ class GenesisScene(BaseScene):
 
         perturbed_offsets: dict[CameraName, np.ndarray] = {}
         for cam_name, base_offset in self._dr_cam_base_offsets.items():
-            if cam_name == CameraName.CAMERA_SCENE:
+            if cam_name in (CameraName.CAMERA_SCENE, CameraName.CAMERA_FRONT):
                 per_cam = cam_cfg.scene_cam
             elif cam_name in (
                 CameraName.CAMERA_TOOL_LEFT,

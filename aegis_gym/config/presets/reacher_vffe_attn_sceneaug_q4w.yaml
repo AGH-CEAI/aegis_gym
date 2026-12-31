@@ -1,0 +1,133 @@
+# Reacher from 3 cameras with 4-query AttentionPool (num_queries=4, [256, 256, 128] MLP), rich world-fixed scene-camera
+# augmentation (88% 5-family background textures, 8 physical 3D table distractors, 2D illumination gradients, cast
+# shadows, temporal exposure/WB fluctuations, specular glare & lens flares, peripheral cables), and physically
+# consistent moving wrist cameras (bg_texture_prob=0.0 so 2D textures are never glued to moving wrist lenses, while 3D
+# distractors, Basler defocus blur, lighting/WB shifts, and glare remain active).
+env:
+  env_name: "reacher_vffe"
+  image_resolution: [128, 128]
+  action_max_angular_speed: 0.2
+  num_obs: 7
+  env_specific_dict:
+    camera_encoder:
+      cameras: ["scene", "tool_left", "tool_right"]
+      backbone: "resnet18"
+      weights: "IMAGENET1K_V1"
+      last_layer: "layer2"
+      native_hw: [224, 224]
+      readout: "attention_pool"
+      pca_stats: null
+      pca_dim: null
+      precision: "fp16"
+      canonicalize_tcp_quat: True
+      scene_distractors: True
+
+rl:
+  class_name: "OnPolicyRunner"
+  num_steps_per_env: 24
+  max_iterations: 3000
+  seed: 1
+  use_cameras: True
+  obs_groups: {"actor": ["policy", "z_scene", "z_tool_left", "z_tool_right"], "critic": ["critic"]}
+  save_interval: 200
+  best_model_skip_iters: 100
+  experiment_name: null
+  run_name: ""
+  algorithm:
+    class_name: "PPO"
+    learning_rate: 0.0001
+    num_learning_epochs: 5
+    num_mini_batches: 8
+    schedule: "fixed"
+    value_loss_coef: 1.0
+    clip_param: 0.2
+    use_clipped_value_loss: True
+    desired_kl: 0.01
+    entropy_coef: 0.0
+    gamma: 0.99
+    lam: 0.95
+    max_grad_norm: 1.0
+    normalize_advantage_per_mini_batch: False
+    rnd_cfg: null
+    symmetry_cfg: null
+  init_member_classes: {}
+  policy:
+    actor:
+      class_name: "aegis_gym.runners.readout_model:ReadoutModel"
+      readout_cfg:
+        class_name: "enc_mem_dec.readouts:AttentionPool"
+        num_heads: 4
+        num_queries: 4
+      hidden_dims: [256, 256, 128]
+      activation: "elu"
+      obs_normalization: False
+      distribution_cfg:
+        class_name: "GaussianDistribution"
+        init_std: 1.0
+        std_type: "scalar"
+    critic:
+      class_name: "MLPModel"
+      hidden_dims: [256, 256, 128]
+      activation: "elu"
+      obs_normalization: False
+    reset_last_layer_weights: {"interval": 0, "part": "both"}
+    detach_actor_grad: False
+
+logger:
+  enable_policy_preview: True
+
+dr:
+  enabled: True
+  image_aug:
+    enabled: True
+    per_episode_aug: True
+    brightness_jitter: 0.35
+    contrast_jitter: 0.30
+    gaussian_noise_std: 0.025
+    gamma_range: 0.22
+    channel_jitter: 0.18
+    blur_prob: 0.30
+    blur_kernel_size: 7
+    blur_sigma_min: 0.4
+    blur_sigma: 1.0
+    tool_blur_prob: 0.75
+    tool_blur_sigma_min: 0.6
+    tool_blur_sigma: 2.2
+    downscale_prob: 0.35
+    downscale_size: 64
+    bg_texture_prob: 0.0
+    scene_bg_texture_prob: 0.88
+    bg_texture_strength: 0.88
+    light_gradient_prob: 0.75
+    light_gradient_strength: 0.45
+    shadow_band_prob: 0.65
+    shadow_band_strength: 0.48
+    temporal_light_jitter: 0.07
+    glare_prob: 0.65
+    glare_max_spots: 3
+    glare_intensity: 0.78
+    scene_cable_prob: 0.75
+    cutout_random_color: True
+    cutout_count: 2
+    border_cutout_prob: 0.65
+    border_max_px: 8
+    cutout:
+      prob: 0.35
+      min_size: 6
+      max_size: 16
+  pd_gains:
+    enabled: True
+    kp_noise: 0.10
+    kv_noise: 0.10
+  max_speed:
+    enabled: True
+    linear_speed_noise: 0.03
+    angular_speed_noise: 0.03
+  cameras_extrinsics:
+    enabled: True
+    scene_cam:
+      translation_std: 0.002
+      rotation_std_deg: 1.0
+    tool_cams:
+      translation_std: 0.001
+      rotation_std_deg: 0.5

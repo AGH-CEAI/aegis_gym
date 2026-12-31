@@ -64,6 +64,7 @@ class LaunchArgs:
     evaluate_checkpoints: bool | None = None
     eval_episodes: int | None = None
     eval_dr_seed: int | None = None
+    target_seeds: list[int] | None = None
 
     def get_raw_args(self) -> Any:
         return self._args_raw
@@ -294,6 +295,16 @@ def parse_arguments(
             "drawn from this seed (default: the nominal domain)."
         ),
     )
+    p.add_argument(
+        "--target-seeds",
+        type=int,
+        nargs="+",
+        default=None,
+        help=(
+            "`eval.py --control=ros` of a reacher policy: one trial per seeded target pose, the "
+            "operator places the box (shown by the aegis_ros `target_box_hologram`) and confirms."
+        ),
+    )
 
     if extra_argparser is not None:
         extra_argparser(p)
@@ -349,4 +360,5 @@ def parse_arguments(
         evaluate_checkpoints=args.evaluate_checkpoints,
         eval_episodes=args.eval_episodes,
         eval_dr_seed=args.eval_dr_seed,
+        target_seeds=args.target_seeds,
     )

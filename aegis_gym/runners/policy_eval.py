@@ -16,7 +16,7 @@ from aegis_gym.envs import BaseEnv
 from aegis_gym.envs.wrappers import innermost_env
 
 from .bc_policy import goal_planar_pose, latent_pose_errors
-from .policy_preview import InferencePolicy, LatentPosePolicy
+from .policy_preview import InferencePolicy, LatentPosePolicy, reset_policy_memory
 
 EpisodeRow = dict[str, float | int | bool]
 
@@ -175,6 +175,7 @@ class PolicyEvaluator:
                 obs = base.reset_seeded(
                     envs_idx=th.arange(num, device=base.device), seeds=seeds
                 )
+                reset_policy_memory(policy)
                 active = th.ones(num, dtype=th.bool, device=base.device)
                 returns = th.zeros(num, device=base.device)
                 lengths = th.zeros(num, dtype=th.long, device=base.device)
@@ -204,6 +205,7 @@ class PolicyEvaluator:
                         pose_errors += th.stack(errors, dim=-1) * active.unsqueeze(-1)
                     self._reseed(wave, 2 * step + 2)
                     obs, rewards, dones, extras = base.step(actions)
+                    reset_policy_memory(policy, dones)
 
                     returns += rewards[:num] * active
                     lengths += active.long()

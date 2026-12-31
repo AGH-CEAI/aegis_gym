@@ -89,6 +89,9 @@ class RosGrpcManipulator(BaseManipulator):
 
         self._cam_map = {
             CameraName.CAMERA_SCENE: RosGrpcCameraName.CAMERA_SCENE,
+            # The gRPC server streams one static camera: for a policy with the front camera start the
+            # server with the front camera's topic in `topic_camera_scene`
+            CameraName.CAMERA_FRONT: RosGrpcCameraName.CAMERA_SCENE,
             CameraName.CAMERA_TOOL_LEFT: RosGrpcCameraName.CAMERA_TOOL_LEFT,
             CameraName.CAMERA_TOOL_RIGHT: RosGrpcCameraName.CAMERA_TOOL_RIGHT,
         }

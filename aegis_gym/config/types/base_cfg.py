@@ -2,6 +2,7 @@ from abc import ABC
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
 from pathlib import Path
+from types import UnionType
 from typing import Any, TypeVar, get_args, get_origin, get_type_hints
 
 from typing_extensions import Self
@@ -28,6 +29,12 @@ class BaseCfg(ABC):
     @classmethod
     def _deserialize(cls, value: Any, typ: Any) -> Any:
         origin = get_origin(typ)
+
+        # an optional BaseCfg derivative (`SomeCfg | None`)
+        if origin is UnionType and len(get_args(typ)) == 2:
+            inner = next(t for t in get_args(typ) if t is not type(None))
+            if is_dataclass(inner):
+                return None if value is None else inner.from_dict(value)
 
         # BaseCfg derivatives
         if is_dataclass(typ):

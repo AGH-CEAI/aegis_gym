@@ -22,6 +22,12 @@ class AlgorithmCfg(BaseCfg):
     normalize_advantage_per_mini_batch: bool
     rnd_cfg: dict | None
     symmetry_cfg: dict | None
+    # `class_name: "aegis_gym.runners.mvdeepmdp:WorldModelPPO"`: the MVDeepMDP world model's loss weights and
+    # optimizer (see the class). None: the other algorithms.
+    world_model: dict | None = None
+    # `class_name: "aegis_gym.runners.lr_decay:LRDecayPPO"`: `start_iter`, `end_iter` and `final_lr` of the linear
+    # decay. None: the other algorithms.
+    lr_decay: dict | None = None
 
 
 @dataclass(slots=True)
@@ -46,6 +52,14 @@ class ActorCfg(BaseCfg):
     activation: str
     obs_normalization: bool
     distribution_cfg: DistributionCfg
+    # The learned readout of a feature-map observation group, for
+    # `class_name: "aegis_gym.runners.readout_model:ReadoutModel"`: its `class_name` (e.g.
+    # "enc_mem_dec.readouts:AttentionPool") and keyword arguments. None: no readout (rsl_rl models).
+    readout_cfg: dict | None = None
+    # `class_name: "aegis_gym.runners.mvdeepmdp:FusionReadoutModel"`: the multimodal fusion of the cameras and the
+    # 1D groups (`fusion`, `latent_dim`, ...) and the MVDeepMDP world model (`hidden_dims`, `kl_balance`, ...).
+    fusion_cfg: dict | None = None
+    world_model_cfg: dict | None = None
 
 
 @dataclass(slots=True)

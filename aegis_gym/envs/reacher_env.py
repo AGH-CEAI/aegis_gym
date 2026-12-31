@@ -35,6 +35,10 @@ class ReacherEnv(BaseEnv):
             Modality.CAMERA_TOOL_LEFT_RGB: self._observe_camera_tool_left,
             Modality.CAMERA_TOOL_RIGHT_RGB: self._observe_camera_tool_right,
         }
+        if cfg.env_cfg.front_camera is not None:
+            self._observation_fns[Modality.CAMERA_FRONT_RGB] = (
+                self._observe_camera_front
+            )
 
         self._setup_scene(cfg=cfg)
         self._scene.build()
@@ -52,6 +56,9 @@ class ReacherEnv(BaseEnv):
 
     def _observe_camera_scene(self) -> th.Tensor:
         return self.manipulator.get_camera_image(camera=CameraName.CAMERA_SCENE)
+
+    def _observe_camera_front(self) -> th.Tensor:
+        return self.manipulator.get_camera_image(camera=CameraName.CAMERA_FRONT)
 
     def _observe_camera_tool_left(self) -> th.Tensor:
         return self.manipulator.get_camera_image(camera=CameraName.CAMERA_TOOL_LEFT)
@@ -192,9 +199,14 @@ class ReacherEnv(BaseEnv):
         self._scene.update_state()
         return ResetReturn(self.get_observations(), self.extras)
 
+    def get_seeded_object_pose(self, seeds: Sequence[int]) -> th.Tensor:
+        """[len(seeds), 7] object poses of `reset_seeded()`."""
+        return self._get_random_object_pose(num_reset=len(seeds), seeds=seeds)
+
     def _reset_idx_seeded(self, envs_idx: th.Tensor, seeds: Sequence[int]) -> None:
-        obj_pose = self._get_random_object_pose(num_reset=len(seeds), seeds=seeds)
+        obj_pose = self.get_seeded_object_pose(seeds)
         self.reset_idx(envs_idx=envs_idx, obj_pose=obj_pose)
+        self._scene.update_state()
 
     def reset_idx(self, envs_idx: th.Tensor, obj_pose: th.Tensor | None = None) -> None:
         """Resets the `envs_idx`, with a random object pose unless given (then without the DR)."""
