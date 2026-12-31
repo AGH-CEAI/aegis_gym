@@ -206,6 +206,7 @@ class ReacherEnv(BaseEnv):
     def _reset_idx_seeded(self, envs_idx: th.Tensor, seeds: Sequence[int]) -> None:
         obj_pose = self.get_seeded_object_pose(seeds)
         self.reset_idx(envs_idx=envs_idx, obj_pose=obj_pose)
+        self._scene.update_state()
 
     def reset_idx(self, envs_idx: th.Tensor, obj_pose: th.Tensor | None = None) -> None:
         """Resets the `envs_idx`, with a random object pose unless given (then without the DR)."""
